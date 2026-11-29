@@ -7,10 +7,9 @@ HostName=hermes-tailscale
 Image=docker.io/tailscale/tailscale:v1.104.7
 GlobalArgs=--runtime=crun
 EnvironmentFile=@REPO@/deploy/podman/env/tailscale.env
+# Userspace mode is required rootless (no NET_ADMIN, no /dev/net/tun);
+# inbound access is `tailscale serve` inside tailscaled. See docs/quadlet.md.
 Environment=TS_STATE_DIR=/var/lib/tailscale
-# Userspace networking is the image default and the only mode that works
-# rootless without NET_ADMIN or /dev/net/tun. Inbound access is provided by
-# `tailscale serve`, which relays inside tailscaled.
 Environment=TS_USERSPACE=true
 Volume=@REPO@/runtime/tailscale-state:/var/lib/tailscale
 Network=hermes-stack.network

@@ -2,28 +2,16 @@
 Description=Hermes web gateway (rootless, s6 image)
 Requires=hermes-tailscale.container
 After=hermes-tailscale.container
-# hermes-web shares tailscale's network namespace, so a tailscale restart must
-# recreate this container too.
+# Shares tailscale's network namespace: a tailscale restart must recreate us.
 PartOf=hermes-tailscale.container
 
 [Container]
 ContainerName=hermes-web
 Image=docker.io/nousresearch/hermes-agent:v0.23.3
 Exec=gateway run
-# Map the host user onto the image's *internal* hermes UID (10000 in v0.23.3),
-# not onto container 1000. Bare keep-id maps host $UID -> container 1000 and
-# leaves hermes at 10000, which then lands in the subuid range (host
-# 100000 + 9999 = 109999). Every chown to hermes, and every file the gateway
-# writes, becomes a subuid-owned file on the host, which the next boot cannot
-# read. keep-id:uid=10000,gid=10000 makes container 10000 the host user, so
-# hermes-owned files stay host-owned with no HERMES_UID remap at all.
-# User=0 keeps the init process as container root so the image's s6 bootstrap
-# can run (it needs CAP_CHOWN inside the userns to seed $HERMES_HOME).
+# Ownership, crun and User=0: see docs/quadlet.md#ownership
 UserNS=keep-id:uid=10000,gid=10000
 User=0
-# runc cannot mount sysfs inside an unprivileged user namespace (EPERM at
-# container init); crun bind-mounts the host's /sys instead. keep-id needs a
-# userns, so this unit must not run under runc.
 GlobalArgs=--runtime=crun
 EnvironmentFile=@REPO@/deploy/podman/env/hermes-web.env
 Volume=@REPO@/runtime/hermes-home:/opt/data

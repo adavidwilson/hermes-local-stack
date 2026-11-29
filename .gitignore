@@ -1,10 +1,15 @@
+# Instance state and secrets: regenerated or backed up, never versioned.
 runtime/hermes-home/**
 !runtime/hermes-home/config.yaml
 
 runtime/tailscale-state/
 
+# Generated per-service env files (podman --env-file format, 0600).
 deploy/podman/env/
 
-*.env*
+# Secrets.
+.env
+.env.*
+*.env
 
 Browser-Profile/

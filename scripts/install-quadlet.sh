@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Install the Quadlet units for this stack into the user's systemd unit search
-# path, render per-service env files, and validate the generated units with
-# Podman's systemd generator.
+# Install the Quadlet units into the user's systemd search path, render the
+# per-service env files, and validate the result with Podman's generator.
 #
 # Run as the user that will own the rootless containers (never with sudo).
 #
@@ -9,208 +8,157 @@
 #   --dry-run   render + validate only; do not install or reload systemd
 #   --start     start hermes-web.service after installing (pulls in deps)
 set -euo pipefail
-
-cd "$(dirname "$0")/.."
-repo=$PWD
+. "$(dirname "$0")/lib.sh"
+cd "$REPO_ROOT"
 
 dry_run=false
 start=false
 while [ $# -gt 0 ]; do
 	case "$1" in
-		--dry-run) dry_run=true; shift ;;
-		--start) start=true; shift ;;
-		-h|--help) sed -n '2,12p' "$0"; exit 0 ;;
-		*) echo "install-quadlet: unknown argument: $1" >&2; exit 2 ;;
+		--dry-run) dry_run=true ;;
+		--start) start=true ;;
+		-h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+		*) die "unknown argument: $1" ;;
 	esac
+	shift
 done
 
-ok() { printf '  ok    %s\n' "$1"; }
-warn() { printf '  warn  %s\n' "$1"; }
-die() { printf 'install-quadlet: %s\n' "$*" >&2; exit 1; }
+# --- Host preflight ------------------------------------------------------
+preflight() {
+	local version runtime image image_uid linger
 
-[ "$(id -u)" != 0 ] || die "run as your normal user, not root (rootless units live in the user's systemd session)"
-[ -f .env ] || die ".env not found — run: cp env.example .env && edit it"
-[ -d deploy/quadlet ] || die "deploy/quadlet missing"
+	[ "$(id -u)" != 0 ] || die "run as your normal user, not root (rootless units live in the user's systemd session)"
+	[ -f .env ] || die ".env not found — run: cp env.example .env && edit it"
+	[ -d "$UNITS_DIR" ] || die "deploy/quadlet missing"
+	command -v podman >/dev/null 2>&1 || die "podman is not installed"
 
-# --- Host preflight -------------------------------------------------------
-if ! command -v podman >/dev/null 2>&1; then
-	die "podman is not installed"
-fi
+	version=$(podman --version 2>/dev/null | awk '{print $3}')
+	if [ -n "$version" ] && [ "$(printf '%s\n5.4.0\n' "$version" | sort -V | head -n1)" != "5.4.0" ]; then
+		warn "podman $version is older than 5.4; Network=<unit>.container ordering is broken before 5.4"
+	fi
+	ok "podman ${version:-unknown}"
 
-podman_version=$(podman --version 2>/dev/null | awk '{print $3}')
-if [ -n "$podman_version" ] && [ "$(printf '%s\n5.4.0\n' "$podman_version" | sort -V | head -n1)" != "5.4.0" ]; then
-	warn "podman $podman_version is older than 5.4; Network=<unit>.container ordering is broken before 5.4"
-fi
-ok "podman ${podman_version:-unknown}"
+	if ! podman info --format '{{.Host.Security.Rootless}}' >/dev/null 2>&1; then
+		warn "podman info failed; rootless mode could not be confirmed"
+	elif [ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" = "false" ]; then
+		warn "podman reports rootful mode; these units are written for rootless"
+	fi
 
-if ! podman info --format '{{.Host.Security.Rootless}}' >/dev/null 2>&1; then
-	warn "podman info failed; rootless mode could not be confirmed"
-elif [ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" = "false" ]; then
-	warn "podman reports rootful mode; these units are written for rootless"
-fi
-ok "podman is reachable"
-
-# hermes-web pins --runtime=crun: under runc a keep-id user namespace cannot
-# mount sysfs, so the container fails at create with
-# "error mounting \"sysfs\" ... operation not permitted".
-if command -v crun >/dev/null 2>&1; then
+	# runc cannot mount sysfs inside the keep-id user namespace; the unit pins crun.
+	command -v crun >/dev/null 2>&1 \
+		|| die "crun is not installed. hermes-web pins --runtime=crun because runc cannot mount sysfs inside a keep-id user namespace (e.g. sudo pacman -S crun), then re-run"
 	ok "crun available ($(command -v crun))"
-else
-	die "crun is not installed. The rootless hermes-web unit pins --runtime=crun because
-    runc cannot mount sysfs inside a keep-id user namespace. Install it first
-    (e.g. sudo pacman -S crun) and re-run."
-fi
-default_runtime=$(podman info --format '{{.Host.OCIRuntime.Name}}' 2>/dev/null || true)
-case "$default_runtime" in
-	crun) ok "podman's default OCI runtime is crun" ;;
-	"") warn "podman's default OCI runtime could not be read" ;;
-	*) warn "podman's default OCI runtime is $default_runtime; hermes-web overrides it with crun" ;;
-esac
 
-grep -q "^$(id -un):" /etc/subuid /etc/subgid 2>/dev/null \
-	&& ok "subuid/subgid range exists for $(id -un)" \
-	|| warn "no /etc/subuid + /etc/subgid entry for $(id -un); rootless userns will fail"
-
-# hermes-web maps the host user onto the image's internal hermes UID. If the
-# pinned tag's hermes UID ever changes, UserNS=keep-id:uid=10000 would map the
-# wrong user and files would silently land in the subuid range again.
-image=$(sed -n 's/^Image=//p' deploy/quadlet/hermes-web.container | head -n1)
-if [ -n "$image" ] && podman image exists "$image" 2>/dev/null; then
-	image_hermes_uid=$(podman run --rm --userns=host --entrypoint /usr/bin/id "$image" -u hermes 2>/dev/null || true)
-	case "$image_hermes_uid" in
-		10000) ok "image hermes UID is 10000 (matches UserNS=keep-id:uid=10000)" ;;
-		'') warn "could not read the hermes UID from $image; skipped keep-id mapping check" ;;
-		*) die "image hermes UID is $image_hermes_uid, but deploy/quadlet/hermes-web.container pins
-    UserNS=keep-id:uid=10000,gid=10000. Update both uid and gid in that unit (and docs/)
-    to keep files owned by your host user, then re-run." ;;
+	runtime=$(podman info --format '{{.Host.OCIRuntime.Name}}' 2>/dev/null || true)
+	case $runtime in
+		crun) ok "podman's default OCI runtime is crun" ;;
+		'') warn "podman's default OCI runtime could not be read" ;;
+		*) warn "podman's default OCI runtime is $runtime; hermes-web overrides it with crun" ;;
 	esac
-else
-	warn "image $image not present locally; skipped keep-id mapping check (podman pull it, then re-run)"
-fi
 
-if command -v pasta >/dev/null 2>&1; then
-	ok "pasta present"
-else
-	warn "pasta not found; Podman 6 requires pasta (slirp4netns was removed)"
-fi
+	grep -q "^$(id -un):" /etc/subuid /etc/subgid 2>/dev/null \
+		&& ok "subuid/subgid range exists for $(id -un)" \
+		|| warn "no /etc/subuid + /etc/subgid entry for $(id -un); rootless userns will fail"
 
-if command -v loginctl >/dev/null 2>&1; then
-	linger=$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null || true)
-	if [ "$linger" = "yes" ]; then
-		ok "systemd linger enabled"
+	# keep-id maps the image's hermes account: a tag bump that changes that UID
+	# would silently miss the mapping and put files back in the subuid range.
+	image=$(sed -n 's/^Image=//p' "$UNITS_DIR/hermes-web.container" | head -n1)
+	if [ -n "$image" ] && podman image exists "$image" 2>/dev/null; then
+		image_uid=$(podman run --rm --userns=host --entrypoint /usr/bin/id "$image" -u hermes 2>/dev/null || true)
+		case $image_uid in
+			10000) ok "image hermes UID is 10000 (matches UserNS=keep-id:uid=10000)" ;;
+			'') warn "could not read the hermes UID from $image; skipped keep-id mapping check" ;;
+			*) die "image hermes UID is $image_uid, but the unit pins keep-id:uid=10000,gid=10000 — update both values in the unit (and docs/quadlet.md), then re-run" ;;
+		esac
 	else
-		warn "linger is off; run: loginctl enable-linger $(id -un) (otherwise units stop at logout)"
+		warn "image $image not present locally; skipped keep-id mapping check (podman pull it, then re-run)"
 	fi
-fi
 
-# --- Runtime directories --------------------------------------------------
-install -d -m 755 runtime/hermes-home
-install -d -m 700 runtime/tailscale-state
-install -d -m 700 runtime/hermes-home/home/.ssh
+	command -v pasta >/dev/null 2>&1 \
+		&& ok "pasta present" \
+		|| warn "pasta not found; Podman 6 requires pasta (slirp4netns was removed)"
 
-uid=$(id -u)
-gid=$(id -g)
-for path in runtime/hermes-home runtime/tailscale-state; do
-	if [ -e "$path" ] && [ "$(stat -c %u "$path")" != "$uid" ]; then
-		die "$path is owned by uid $(stat -c %u "$path"), not $uid. Fix it as root first:
-    sudo chown -R $uid:$gid $path
-    (or, for subuid-owned files: podman unshare chown -R 0:0 $path)"
+	if command -v loginctl >/dev/null 2>&1; then
+		linger=$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null || true)
+		[ "$linger" = "yes" ] \
+			&& ok "systemd linger enabled" \
+			|| warn "linger is off; run: loginctl enable-linger $(id -un) (otherwise units stop at logout)"
 	fi
-done
+}
 
-# Any entry not owned by the host user inside hermes-home is either a leftover
-# from a different user or, far more often, a subuid leftover: a container whose
-# hermes UID was not mapped onto the host user chowned the volume to 10000,
-# which lands as 109999 with /etc/subuid "user:100000:65536". The container
-# cannot read those files and the gateway restart-loops.
-if [ -d runtime/hermes-home ] && \
-	[ -n "$(find runtime/hermes-home ! -user "$uid" -print -quit 2>/dev/null)" ]; then
-	foreign=$(find runtime/hermes-home ! -user "$uid" -print -quit 2>/dev/null)
-	die "runtime/hermes-home contains files not owned by $uid (e.g. $foreign).
-    This is the subuid-leftover symptom: repair it inside the user namespace, then re-run:
-    podman unshare chown -R 0:0 runtime/hermes-home"
-fi
-if [ -e runtime/tailscale-state ] && \
-	[ -n "$(find runtime/tailscale-state ! -user "$uid" -print -quit 2>/dev/null)" ]; then
-	die "runtime/tailscale-state contains files not owned by $uid. Fix it as root first:
-    sudo chown -R $uid:$gid runtime/tailscale-state
-    (or, for subuid-owned files: podman unshare chown -R 0:0 runtime/tailscale-state)"
-fi
-ok "runtime directories are owned by $uid:$gid"
+# --- Runtime directories -------------------------------------------------
+runtime_dirs() {
+	local uid gid path foreign
+	uid=$(id -u)
+	gid=$(id -g)
 
-# --- Render env files -----------------------------------------------------
-bash scripts/render-quadlet-env.sh
+	install -d -m 755 runtime/hermes-home
+	install -d -m 700 runtime/tailscale-state runtime/hermes-home/home/.ssh
 
-# --- Stage and validate units --------------------------------------------
-stage=$(mktemp -d "${TMPDIR:-/tmp}/hermes-quadlet.XXXXXX")
-trap 'rm -rf "$stage"' EXIT
+	for path in runtime/hermes-home runtime/tailscale-state; do
+		if [ "$(stat -c %u "$path")" != "$uid" ]; then
+			die "$path is owned by uid $(stat -c %u "$path"), not $uid. Fix as root: sudo chown -R $uid:$gid $path (subuid files: podman unshare chown -R 0:0 $path)"
+		fi
+		# Anything not owned by us is a subuid leftover: a container chowned it to
+		# UID 10000 without the mapping, which lands as 109999, and hermes cannot
+		# read it on the next boot.
+		foreign=$(find "$path" ! -user "$uid" -print -quit 2>/dev/null || true)
+		if [ -n "$foreign" ]; then
+			die "$path contains files not owned by $uid (e.g. $foreign) — subuid leftover. Repair: podman unshare chown -R 0:0 $path"
+		fi
+	done
+	ok "runtime directories are owned by $uid:$gid"
+}
 
-repo_escaped=${repo//|/\\|}
-for src in deploy/quadlet/*; do
-	[ -f "$src" ] || continue
-	dest="$stage/$(basename "$src")"
-	sed "s|@REPO@|$repo_escaped|g" "$src" >"$dest"
-done
+# --- Stage + validate ----------------------------------------------------
+# Sets STAGE for the install step.
+stage_and_validate() {
+	local rc=0
+	STAGE=$(mktemp -d "${TMPDIR:-/tmp}/hermes-quadlet.XXXXXX")
+	trap 'rm -rf "$STAGE"' EXIT
+	stage_units "$STAGE"
 
-grep -q "@REPO@" "$stage"/* 2>/dev/null && die "unsubstituted @REPO@ left in a unit"
+	validate_units "$STAGE" 2>/dev/null || rc=$?
+	case $rc in
+		0)
+			ok "podman-system-generator accepted the units"
+			assert_generated "$STAGE/generated.txt" warn
+			;;
+		1)
+			sed -n '1,20p' "$STAGE/generated.err" >&2
+			die "podman-system-generator rejected the units (see above)"
+			;;
+		*) warn "podman-system-generator not found; skipped generator validation" ;;
+	esac
+}
 
-generator=""
-validated=false
-for candidate in \
-	"$(command -v podman-system-generator 2>/dev/null || true)" \
-	/usr/lib/systemd/system-generators/podman-system-generator \
-	/usr/libexec/systemd/system-generators/podman-system-generator; do
-	[ -n "$candidate" ] && [ -x "$candidate" ] && { generator=$candidate; break; }
-done
-
-if [ -n "$generator" ]; then
-	if QUADLET_UNIT_DIRS="$stage" "$generator" --user --dryrun >"$stage/generated.txt" 2>"$stage/generated.err"; then
-		validated=true
-		ok "podman-system-generator accepted the units"
-		grep -qE -- '--userns(=| )keep-id:uid=10000,gid=10000' "$stage/generated.txt" \
-			&& ok "hermes-web generates keep-id:uid=10000,gid=10000" \
-			|| warn "hermes-web generated unit does not map the host user onto UID 10000"
-		grep -qE -- '--user(=| )0' "$stage/generated.txt" \
-			&& ok "hermes-web generates --user 0" \
-			|| warn "hermes-web generated unit does not show --user 0"
-	else
-		sed -n '1,20p' "$stage/generated.err" >&2
-		die "podman-system-generator rejected the units (see above)"
-	fi
-else
-	warn "podman-system-generator not found; skipped generator validation"
-fi
-
-if $dry_run; then
-	if $validated; then
-		printf '\nDry run complete: units rendered and generator-checked (staging dir removed).\n'
-	else
-		printf '\nDry run complete: units rendered; generator validation was skipped (staging dir removed).\n'
-	fi
-	exit 0
-fi
-
-# --- Install --------------------------------------------------------------
-unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd"
-install -d -m 755 "$unit_dir"
-
-for src in "$stage"/*.container "$stage"/*.network; do
-	[ -f "$src" ] || continue
-	install -m 644 "$src" "$unit_dir/$(basename "$src")"
-done
-ok "installed units to $unit_dir"
+# --- Install -------------------------------------------------------------
+install_units() {
+	local unit_dir=$1 src
+	install -d -m 755 "$unit_dir"
+	for src in "$STAGE"/*.container "$STAGE"/*.network; do
+		[ -f "$src" ] || continue
+		install -m 644 "$src" "$unit_dir/$(basename "$src")"
+	done
+	ok "installed units to $unit_dir"
+}
 
 # Optional extra workspace mount, as a drop-in so the base unit stays static.
-dropin_dir="$unit_dir/hermes-web.container.d"
-extra=$(sed -n 's/^[[:space:]]*\(export[[:space:]]*\)\{0,1\}HERMES_EXTRA_WORKSPACE[[:space:]]*=[[:space:]]*//p' .env | tail -n1)
-case "$extra" in
-	\"*\") extra=${extra#\"}; extra=${extra%\"} ;;
-	\'*\') extra=${extra#\'}; extra=${extra%\'} ;;
-esac
-if [ -n "$extra" ]; then
-	case "$extra" in
+extra_workspace_dropin() {
+	local unit_dir=$1 dropin_dir=$1/hermes-web.container.d extra extra_path
+	extra=$(sed -n 's/^[[:space:]]*\(export[[:space:]]*\)\{0,1\}HERMES_EXTRA_WORKSPACE[[:space:]]*=[[:space:]]*//p' .env | tail -n1)
+	case $extra in
+		\"*) extra=${extra#\"}; extra=${extra%\"} ;;
+		\'*) extra=${extra#\'}; extra=${extra%\'} ;;
+	esac
+	if [ -z "$extra" ]; then
+		rm -f "$dropin_dir/10-extra-workspace.conf"
+		rmdir "$dropin_dir" 2>/dev/null || true
+		return 0
+	fi
+	case $extra in
 		/*) extra_path=$extra ;;
-		*) extra_path="$repo/$extra" ;;
+		*) extra_path=$REPO_ROOT/$extra ;;
 	esac
 	extra_path=$(realpath -m "$extra_path")
 	[ -d "$extra_path" ] || warn "HERMES_EXTRA_WORKSPACE=$extra does not exist; Podman will create it"
@@ -221,25 +169,38 @@ if [ -n "$extra" ]; then
 		printf 'Volume=%s:/opt/data/workspace/projects/Organize\n' "$extra_path"
 	} >"$dropin_dir/10-extra-workspace.conf"
 	ok "extra workspace mounted from $extra_path"
-else
-	rm -f "$dropin_dir/10-extra-workspace.conf"
-	rmdir "$dropin_dir" 2>/dev/null || true
-fi
+}
 
-if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
-	systemctl --user daemon-reload
-	ok "systemctl --user daemon-reload"
-	systemctl --user cat hermes-web.service >/dev/null 2>&1 \
-		&& ok "generated hermes-web.service is visible" \
-		|| warn "hermes-web.service not visible yet; check: systemctl --user daemon-reload"
-else
-	warn "systemd user manager unavailable here; run 'systemctl --user daemon-reload' on the host"
-fi
-
-if command -v podman >/dev/null 2>&1; then
-	if podman ps --format '{{.Names}}' 2>/dev/null | grep -qE '^(hermes-web|hermes-tailscale)$'; then
-		warn "containers with these names are already running; restart the units to pick up new definitions"
+reload_systemd() {
+	if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+		systemctl --user daemon-reload
+		ok "systemctl --user daemon-reload"
+		systemctl --user cat hermes-web.service >/dev/null 2>&1 \
+			&& ok "generated hermes-web.service is visible" \
+			|| warn "hermes-web.service not visible yet; check: systemctl --user daemon-reload"
+	else
+		warn "systemd user manager unavailable here; run 'systemctl --user daemon-reload' on the host"
 	fi
+}
+
+# --- Main ----------------------------------------------------------------
+preflight
+runtime_dirs
+bash "$REPO_ROOT/scripts/render-quadlet-env.sh"
+stage_and_validate
+
+if $dry_run; then
+	printf '\nDry run complete: units rendered and checked (staging dir removed).\n'
+	exit 0
+fi
+
+unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd"
+install_units "$unit_dir"
+extra_workspace_dropin "$unit_dir"
+reload_systemd
+
+if podman ps --format '{{.Names}}' 2>/dev/null | grep -qE '^(hermes-web|hermes-tailscale)$'; then
+	warn "containers with these names are already running; restart the units to pick up new definitions"
 fi
 
 cat <<EOF

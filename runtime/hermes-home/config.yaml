@@ -46,9 +46,9 @@ plugins:
   enabled:
     - disk-cleanup
     - security-guidance
-  disabled: []
 stt:
   enabled: false
+# Deliberately a subset of the built-in toolsets: no tts/video/image_gen/x_search.
 platform_toolsets:
   cli:
     - browser
@@ -66,35 +66,5 @@ platform_toolsets:
     - todo
     - vision
     - web
-known_plugin_toolsets:
-  cli:
-    - a2a
-known_builtin_toolsets:
-  cli:
-    - browser
-    - clarify
-    - code_execution
-    - computer_use
-    - connections
-    - context_engine
-    - cronjob
-    - delegation
-    - discord
-    - discord_admin
-    - file
-    - image_gen
-    - kanban
-    - memory
-    - session_search
-    - skills
-    - stt
-    - terminal
-    - todo
-    - tts
-    - video
-    - video_gen
-    - vision
-    - web
-    - x_search
 sessions:
   auto_prune: true

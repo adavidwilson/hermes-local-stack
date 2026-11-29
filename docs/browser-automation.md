@@ -8,7 +8,7 @@ The **client** is the machine that runs `ssh` and holds the key — inside this 
 
 Write the config to `runtime/hermes-home/home/.ssh/config`, owned by the host user,
 mode 0600. It is inside the mounted `HERMES_HOME`, so no extra mount is needed and the
-container's `hermes` user (UID 1000) can read it.
+container's `hermes` user (UID 10000 under the keep-id mapping) can read it.
 
 ## 1. Create the key (client)
 

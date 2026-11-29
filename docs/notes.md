@@ -1,4 +1,6 @@
-# TODO
+# Notes
+
+Working list of questions and things to try. Not part of the deployment contract.
 
 ## Troubleshooting
 
@@ -20,23 +22,15 @@
 - Fallback and auxiliary models
 - Subagents and mixtures of agents
 
-## HTTPS
+## Model providers with a free tier
 
-- Need HTTPS to get certain features working like notifications in Brave.
-- Options:
-  - Tailscale tailnet https
-    - Downsides: Publishes machine names, and prevents changing tailnet ID
-  - Self-signed cert
-
-## Model Providers with Free Tier
-
-- TODO: Document the limits for each
+- TODO: document the limits for each
   - Providers
     - ChatGPT/Codex
     - Nous Portal
     - OpenRouter
-  - API Keys
+  - API keys
     - OpenCode Zen
     - NVIDIA NIM
     - GMI Cloud
-    - TODO: Check Azure Foundry and lower
+    - TODO: check Azure Foundry and lower
