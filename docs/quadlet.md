@@ -25,7 +25,7 @@ on disk.
 - Boot is native (`[Install] WantedBy=default.target` + linger), not a wrapper unit.
 - One lifecycle tool (`systemctl --user`), one log sink (`journalctl`), native
   restart policy.
-- No external orchestration provider to pin or debug, and `UserNS=keep-id` is
+- No external orchestration provider to pin or debug, and `UserNS=keep-id:uid=10000,gid=10000` is
   passed straight to Podman.
 
 ## Units
@@ -56,27 +56,48 @@ After=hermes-tailscale.container
 PartOf=hermes-tailscale.container
 
 [Container]
-UserNS=keep-id
+UserNS=keep-id:uid=10000,gid=10000
 User=0
-PodmanArgs=--runtime=crun
+GlobalArgs=--runtime=crun
 Network=hermes-tailscale.container
 EnvironmentFile=@REPO@/deploy/podman/env/hermes-web.env
 Volume=@REPO@/runtime/hermes-home:/opt/data
 ```
 
-`UserNS=keep-id` + `User=0` is the rootless startup fix: `keep-id` maps the host
-user to container UID 1000 so the `hermes` user owns the bind mount, while `User=0`
-keeps the init process as root so the image's s6 bootstrap can remap `hermes` and
-seed `$HERMES_HOME` without tripping the image's `--user` guard. Both lines are
-required — `keep-id` alone trips the guard.
+`UserNS=keep-id:uid=10000,gid=10000` maps *your host user* onto the image's
+internal `hermes` UID (10000 in v0.23.3). That is the whole ownership fix:
+
+- Under this mapping, container UID 10000 is host `$UID`, so everything `hermes`
+  chowns or writes under `/opt/data` lands owned by you on the host.
+- Bare `UserNS=keep-id` maps host `$UID` to container **1000**, and leaves the
+  image's `hermes` at 10000. Container UID 10000 is outside that mapping, so it
+  resolves through `/etc/subuid` — with `hermes:100000:65536` that is host UID
+  **109999**. Every `chown hermes` and every gateway write then lands on a
+  subuid, and the next boot's `hermes` (still 10000) cannot read its own
+  `installs/*/facts.json`, so the gateway exits 1 and systemd restart-loops.
+- `User=0` keeps the init process as container root so the image's s6 bootstrap
+  can chown/seed `$HERMES_HOME`; `keep-id` alone starts as the host UID and the
+  image's `--user` guard rejects that.
+- Do **not** pass `HERMES_UID`/`HERMES_GID`. Those make the image run
+  `usermod -u <host uid> hermes`, which moves `hermes` off the UID that
+  `keep-id:uid=10000` pins and back into the subuid range. The mapping makes the
+  remap unnecessary.
+
+Verify the mapping on a running container:
+
+```bash
+podman exec hermes-web id -u hermes      # 10000
+podman exec hermes-web cat /proc/self/uid_map
+stat -c '%u %n' runtime/hermes-home      # your UID, never 109999
+```
 
 `Requires=` + `After=` gate startup on Tailscale becoming healthy. `PartOf=` makes a
 Tailscale restart restart the web container too, because it shares Tailscale's
-network namespace. `PodmanArgs=--runtime=crun` is required: `keep-id` creates an
+network namespace. `GlobalArgs=--runtime=crun` is required: `keep-id` creates an
 unprivileged user namespace, and `runc` cannot mount `sysfs` there — it fails at
 container init with `error mounting "sysfs" ... operation not permitted`. `crun`
-bind-mounts the host's `/sys` instead, so the unit must not run under `runc`. `@REPO@`
-is substituted with the absolute repo path by `scripts/install-quadlet.sh`.
+bind-mounts the host's `/sys` instead. `@REPO@` is substituted with the absolute
+repo path by `scripts/install-quadlet.sh`.
 
 ## Environment files
 
@@ -87,12 +108,23 @@ file per service with only the keys that service needs, because a shared systemd
 | File | Keys |
 |---|---|
 | `tailscale.env` | `TS_AUTHKEY` |
-| `hermes-web.env` | `DASHBOARD_USERNAME`, `DASHBOARD_PASSWORD`, `OPENROUTER_API_KEY`, `HERMES_UID`, `HERMES_GID` |
+| `hermes-web.env` | `DASHBOARD_USERNAME`, `DASHBOARD_PASSWORD`, `OPENROUTER_API_KEY` |
 
-`HERMES_UID`/`HERMES_GID` come from `id -u`/`id -g` at render time, not from the
-`.env` default. `OPENROUTER_API_KEY` reaches the container as a normal environment
-variable; Hermes reads it for the `openrouter` provider named in `config.yaml`.
-The generated directory is git-ignored and mode 0700, files mode 0600.
+These files are **Podman `--env-file` format**, not systemd `EnvironmentFile`
+syntax: Quadlet's `EnvironmentFile=` is translated to `podman --env-file`, and
+Podman uses each value literally — no quote stripping, no escapes, no expansion.
+`KEY="secret"` therefore hands the container a value whose first and last
+characters are `"`. The renderer writes bare `KEY=value` and rejects newlines,
+the only thing the format cannot represent.
+
+`HERMES_UID`/`HERMES_GID` are deliberately absent: the unit maps the host user
+onto image UID 10000 via `keep-id:uid=10000,gid=10000`, so no `usermod` remap is
+needed and passing one would move `hermes` into the subuid range. `env.example`
+keeps the keys only as a commented warning.
+
+`OPENROUTER_API_KEY` reaches the container as a normal environment variable;
+Hermes reads it for the `openrouter` provider named in `config.yaml`. The
+generated directory is git-ignored and mode 0700, files mode 0600.
 
 ## Install
 
@@ -103,10 +135,12 @@ loginctl enable-linger "$USER"              # survive logout and start at boot
 systemctl --user start hermes-web.service   # pulls in tailscale
 ```
 
-The installer refuses root-owned runtime directories, creates
-`runtime/hermes-home`, `runtime/tailscale-state`, `runtime/hermes-home/home/.ssh`,
-and adds an optional `HERMES_EXTRA_WORKSPACE` drop-in. Units are generated with
-absolute paths, so re-run it after editing `deploy/quadlet/`.
+The installer refuses runtime directories that are not owned by you (including
+subuid leftovers), creates `runtime/hermes-home`, `runtime/tailscale-state`,
+`runtime/hermes-home/home/.ssh`, checks that the pinned image's `hermes` user is
+UID 10000 (so `keep-id:uid=10000` maps the right account), and adds an optional
+`HERMES_EXTRA_WORKSPACE` drop-in. Units are generated with absolute paths, so
+re-run it after editing `deploy/quadlet/`.
 
 ## Operate
 
@@ -153,14 +187,26 @@ rsync -a runtime/hermes-home/ runtime/hermes-home-backup-$(date +%Y%m%d%H%M%S)/
 
 - **`[stage2] ERROR: container started with --user 1000`** — `User=0` is missing from
   `hermes-web.container`, or the unit was not re-installed after an edit.
+- **`PermissionError: ... /opt/data/installs/<key>/facts.json` then an exit-1 restart
+  loop, and `runtime/hermes-home` flips to UID 109999 on every start** — the volume is
+  reaching the container's `hermes` through the subuid map. Check
+  `UserNS=keep-id:uid=10000,gid=10000` is in the *installed* unit
+  (`systemctl --user cat hermes-web.service`) and that `HERMES_UID` is not in
+  `deploy/podman/env/hermes-web.env`. Repair the tree with
+  `podman unshare chown -R 0:0 runtime/hermes-home` (you cannot `chown` a subuid
+  file as your user; inside the namespace it is UID 10000 and root can take it
+  back), re-run `scripts/install-quadlet.sh`, then restart.
 - **`error mounting "sysfs" ... operation not permitted` at container create** — the
   container ran under `runc`. `keep-id` needs a userns and `runc` cannot mount sysfs
   inside one. Install crun (`sudo pacman -S crun` on Arch), confirm
   `podman info --format '{{.Host.OCIRuntime.Name}}'`, re-run
   `scripts/install-quadlet.sh`, then restart. The unit already pins
-  `PodmanArgs=--runtime=crun`; if it still happens, crun is missing or broken.
-- **Files in `runtime/hermes-home` owned by a subuid** — `HERMES_UID` in the rendered
-  `hermes-web.env` differs from the host UID; re-run the env renderer.
+  `GlobalArgs=--runtime=crun`; if it still happens, crun is missing or broken.
+- **Files in `runtime/hermes-home` owned by a subuid** — `scripts/check.sh` reports
+  this before you start. It is always the same two causes: a bare `UserNS=keep-id`
+  (hermes UID 10000 unmapped → 109999) or a `HERMES_UID`/`HERMES_GID` value in the
+  rendered env file triggering `usermod`. Fix the unit/env and repair ownership with
+  `podman unshare chown -R 0:0 runtime/hermes-home`.
 - **Container unreachable on the tailnet** — `podman exec hermes-web tailscale serve status`
   must show the `:9120` rule; re-check the Tailscale auth key in `.env`.
 - **401/model errors from OpenRouter** — `OPENROUTER_API_KEY` is missing or stale in

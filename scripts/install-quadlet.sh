@@ -71,6 +71,23 @@ grep -q "^$(id -un):" /etc/subuid /etc/subgid 2>/dev/null \
 	&& ok "subuid/subgid range exists for $(id -un)" \
 	|| warn "no /etc/subuid + /etc/subgid entry for $(id -un); rootless userns will fail"
 
+# hermes-web maps the host user onto the image's internal hermes UID. If the
+# pinned tag's hermes UID ever changes, UserNS=keep-id:uid=10000 would map the
+# wrong user and files would silently land in the subuid range again.
+image=$(sed -n 's/^Image=//p' deploy/quadlet/hermes-web.container | head -n1)
+if [ -n "$image" ] && podman image exists "$image" 2>/dev/null; then
+	image_hermes_uid=$(podman run --rm --userns=host --entrypoint /usr/bin/id "$image" -u hermes 2>/dev/null || true)
+	case "$image_hermes_uid" in
+		10000) ok "image hermes UID is 10000 (matches UserNS=keep-id:uid=10000)" ;;
+		'') warn "could not read the hermes UID from $image; skipped keep-id mapping check" ;;
+		*) die "image hermes UID is $image_hermes_uid, but deploy/quadlet/hermes-web.container pins
+    UserNS=keep-id:uid=10000,gid=10000. Update both uid and gid in that unit (and docs/)
+    to keep files owned by your host user, then re-run." ;;
+	esac
+else
+	warn "image $image not present locally; skipped keep-id mapping check (podman pull it, then re-run)"
+fi
+
 if command -v pasta >/dev/null 2>&1; then
 	ok "pasta present"
 else
@@ -96,13 +113,28 @@ gid=$(id -g)
 for path in runtime/hermes-home runtime/tailscale-state; do
 	if [ -e "$path" ] && [ "$(stat -c %u "$path")" != "$uid" ]; then
 		die "$path is owned by uid $(stat -c %u "$path"), not $uid. Fix it as root first:
-    sudo chown -R $uid:$gid $path"
+    sudo chown -R $uid:$gid $path
+    (or, for subuid-owned files: podman unshare chown -R 0:0 $path)"
 	fi
 done
+
+# Any entry not owned by the host user inside hermes-home is either a leftover
+# from a different user or, far more often, a subuid leftover: a container whose
+# hermes UID was not mapped onto the host user chowned the volume to 10000,
+# which lands as 109999 with /etc/subuid "user:100000:65536". The container
+# cannot read those files and the gateway restart-loops.
+if [ -d runtime/hermes-home ] && \
+	[ -n "$(find runtime/hermes-home ! -user "$uid" -print -quit 2>/dev/null)" ]; then
+	foreign=$(find runtime/hermes-home ! -user "$uid" -print -quit 2>/dev/null)
+	die "runtime/hermes-home contains files not owned by $uid (e.g. $foreign).
+    This is the subuid-leftover symptom: repair it inside the user namespace, then re-run:
+    podman unshare chown -R 0:0 runtime/hermes-home"
+fi
 if [ -e runtime/tailscale-state ] && \
 	[ -n "$(find runtime/tailscale-state ! -user "$uid" -print -quit 2>/dev/null)" ]; then
 	die "runtime/tailscale-state contains files not owned by $uid. Fix it as root first:
-    sudo chown -R $uid:$gid runtime/tailscale-state"
+    sudo chown -R $uid:$gid runtime/tailscale-state
+    (or, for subuid-owned files: podman unshare chown -R 0:0 runtime/tailscale-state)"
 fi
 ok "runtime directories are owned by $uid:$gid"
 
@@ -135,9 +167,9 @@ if [ -n "$generator" ]; then
 	if QUADLET_UNIT_DIRS="$stage" "$generator" --user --dryrun >"$stage/generated.txt" 2>"$stage/generated.err"; then
 		validated=true
 		ok "podman-system-generator accepted the units"
-		grep -qE -- '--userns(=| )keep-id' "$stage/generated.txt" \
-			&& ok "hermes-web generates keep-id userns" \
-			|| warn "hermes-web generated unit does not show a keep-id userns"
+		grep -qE -- '--userns(=| )keep-id:uid=10000,gid=10000' "$stage/generated.txt" \
+			&& ok "hermes-web generates keep-id:uid=10000,gid=10000" \
+			|| warn "hermes-web generated unit does not map the host user onto UID 10000"
 		grep -qE -- '--user(=| )0' "$stage/generated.txt" \
 			&& ok "hermes-web generates --user 0" \
 			|| warn "hermes-web generated unit does not show --user 0"

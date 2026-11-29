@@ -39,8 +39,10 @@ device ──Tailscale──▶ hermes-tailscale (container, userspace mode)
 | `deploy/podman/env/` | Generated per-service env files | ignored |
 | `.env` | Sign-in creds, OpenRouter key, Tailscale auth key | ignored |
 
-State and secrets are git-ignored: regenerated or backed up, not versioned. Files are
-created as `HERMES_UID`/`HERMES_GID` (default 1000); `chown` on the host if your user differs.
+State and secrets are git-ignored: regenerated or backed up, not versioned. Files under
+`runtime/` are created owned by the host user: `hermes-web` maps your UID onto the
+image's internal `hermes` UID (10000) via `keep-id:uid=10000,gid=10000`, so no
+`HERMES_UID`/`chown` step is needed.
 
 ## Prerequisites
 
@@ -107,9 +109,11 @@ Driving a real Chrome requires an SSH tunnel to the host's browser. See
 ## Rootless Podman (Quadlet)
 
 Two containers and one network, defined as systemd units under `deploy/quadlet/`. The
-rootless `hermes-web` startup fix is `UserNS=keep-id` + `User=0`: `keep-id` maps the host
-user to container UID 1000, while `User=0` keeps the init process as root so the image's
-s6 bootstrap can remap `hermes` and seed `$HERMES_HOME`. Both lines are required — see
+rootless `hermes-web` ownership fix is `UserNS=keep-id:uid=10000,gid=10000` + `User=0`:
+the mapping puts *your host user* on the image's internal `hermes` UID (10000), so
+container-written files stay host-owned, while `User=0` keeps init as root for the
+image's s6 bootstrap. Bare `keep-id` is wrong here — it maps your UID to 1000 and leaves
+`hermes` (10000) in the subuid range, so the volume flips to UID 109999. See
 [`docs/quadlet.md`](docs/quadlet.md) for the unit reference, caveats, and troubleshooting.
 
 Prerequisites: Podman ≥ 5.4 (6.x requires pasta), cgroup v2, a working `systemctl --user`
@@ -154,7 +158,8 @@ bash scripts/check.sh
 
 Checks, with no extra dependencies: the units are present and well formed, every unit
 reference resolves, image references are fully qualified, `hermes-web` keeps the
-`UserNS=keep-id` + `User=0` pair and shares Tailscale's netns, no secrets live in unit
+`UserNS=keep-id:uid=10000,gid=10000` + `User=0` pair and shares Tailscale's netns, the
+runtime volume is owned by the host user (no subuid leftovers), no secrets live in unit
 files, `model.provider` is `openrouter` and `model.default` matches a
 `provider_routing.models` entry, `OPENROUTER_API_KEY` is documented in `env.example` and
 rendered into `hermes-web.env`, every script named by the docs exists, and — when the

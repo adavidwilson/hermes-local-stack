@@ -49,19 +49,20 @@ for f in "$units"/*.container; do
 	esac
 done
 
-# The rootless hermes-web fix is a pair: keep-id alone starts the container as the
-# host UID and trips the image's s6 bootstrap guard.
-contains hermes-web.container 'UserNS=keep-id' \
-	&& ok "hermes-web uses UserNS=keep-id" \
-	|| bad "hermes-web does not set UserNS=keep-id"
+# The rootless hermes-web fix is a pair: map the host user onto the image's
+# internal hermes UID (10000) so hermes-owned files are host-owned, and keep
+# init as root so the image's s6 bootstrap can run.
+contains hermes-web.container 'UserNS=keep-id:uid=10000,gid=10000' \
+	&& ok "hermes-web maps the host user onto image UID 10000" \
+	|| bad "hermes-web does not set UserNS=keep-id:uid=10000,gid=10000 — bare keep-id leaves hermes in the subuid range (files become 109999)"
 contains hermes-web.container 'User=0' \
 	&& ok "hermes-web pins User=0 (init as root for s6)" \
-	|| bad "hermes-web sets UserNS=keep-id without User=0 — the image's --user guard will reject startup"
+	|| bad "hermes-web does not pin User=0 — the image's s6 bootstrap guard will reject startup"
 
 # runc cannot mount sysfs in an unprivileged userns; keep-id needs one.
-contains hermes-web.container 'PodmanArgs=--runtime=crun' \
+contains hermes-web.container 'GlobalArgs=--runtime=crun' \
 	&& ok "hermes-web pins the crun OCI runtime" \
-	|| bad "hermes-web lacks PodmanArgs=--runtime=crun — under runc it fails at container init with 'error mounting sysfs: operation not permitted'"
+	|| bad "hermes-web lacks GlobalArgs=--runtime=crun — under runc it fails at container init with 'error mounting sysfs: operation not permitted'"
 
 contains hermes-web.container 'Network=hermes-tailscale.container' \
 	&& ok "hermes-web shares tailscale's network namespace" \
@@ -167,6 +168,18 @@ for src in runtime/hermes-home runtime/tailscale-state runtime/hermes-home/home/
 	[ -e "$src" ] || warn "bind source ${src} missing — run: bash scripts/install-quadlet.sh"
 done
 
+# The volume must be owned by the host user. Subuid owners (100000..165535 for
+# /etc/subuid "user:100000:65536") mean a container chowned it to an unmapped
+# UID; hermes then cannot read its own install state and restart-loops.
+if [ -d runtime/hermes-home ]; then
+	foreign=$(find runtime/hermes-home ! -user "$(id -u)" -print -quit 2>/dev/null || true)
+	if [ -n "$foreign" ]; then
+		bad "runtime/hermes-home has non-user-owned files (e.g. $foreign) — subuid leftover; repair: podman unshare chown -R 0:0 runtime/hermes-home"
+	else
+		ok "runtime/hermes-home is owned by the host user"
+	fi
+fi
+
 # Env files are generated and git-ignored; absence is not a failure on a clean
 # checkout, but a present .env means they should be rendered.
 if [ -f .env ]; then
@@ -175,9 +188,18 @@ if [ -f .env ]; then
 	done
 	[ -f deploy/podman/env/inference.env ] && bad "deploy/podman/env/inference.env still exists"
 	[ -f deploy/podman/env/hermes-web.env ] && {
+		# Quadlet EnvironmentFile= is podman --env-file: values are literal, so
+		# quotes reach the container verbatim and break UID validation/secrets.
+		if grep -qE '^[A-Za-z_][A-Za-z0-9_]*="' deploy/podman/env/*.env; then
+			bad "an env file quotes a value; podman --env-file keeps the quotes literally"
+		else
+			ok "env files are unquoted (podman --env-file format)"
+		fi
+		# HERMES_UID must not be passed: the unit maps the host user onto image
+		# UID 10000, and a remap would move hermes into the subuid range.
 		grep -q '^HERMES_UID=' deploy/podman/env/hermes-web.env \
-			&& ok "hermes-web.env records HERMES_UID" \
-			|| bad "hermes-web.env lacks HERMES_UID"
+			&& bad "hermes-web.env sets HERMES_UID — the image would usermod hermes off the keep-id mapping" \
+			|| ok "hermes-web.env does not set HERMES_UID"
 		grep -q '^OPENROUTER_API_KEY=' deploy/podman/env/hermes-web.env \
 			&& ok "hermes-web.env carries OPENROUTER_API_KEY" \
 			|| bad "hermes-web.env lacks OPENROUTER_API_KEY"
@@ -204,9 +226,9 @@ if [ -n "$generator" ]; then
 	done
 	if QUADLET_UNIT_DIRS="$stage" "$generator" --user --dryrun >"$stage/out" 2>"$stage/err"; then
 		ok "generator accepted the units"
-		grep -qE -- '--userns(=| )keep-id' "$stage/out" \
-			&& ok "generated command has keep-id userns" \
-			|| bad "generated command lacks a keep-id userns"
+		grep -qE -- '--userns(=| )keep-id:uid=10000,gid=10000' "$stage/out" \
+			&& ok "generated command maps the host user onto container UID 10000" \
+			|| bad "generated command lacks --userns keep-id:uid=10000,gid=10000"
 		grep -qE -- '--user(=| )0' "$stage/out" \
 			&& ok "generated command has --user 0" \
 			|| bad "generated command lacks --user 0"
