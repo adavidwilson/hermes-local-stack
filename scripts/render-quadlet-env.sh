@@ -102,8 +102,8 @@ fi
 
 tailscale_key=$(require TAILSCALE_AUTHKEY)
 openrouter_key=$(require OPENROUTER_API_KEY)
-dash_user=$(require DASHBOARD_USERNAME)
-dash_pass=$(require DASHBOARD_PASSWORD)
+dash_user=$(require HERMES_DASHBOARD_BASIC_AUTH_USERNAME)
+dash_pass=$(require HERMES_DASHBOARD_BASIC_AUTH_PASSWORD)
 
 install -d -m 700 "$out_dir"
 
@@ -111,8 +111,8 @@ write_env "$out_dir/tailscale.env" \
 	TS_AUTHKEY "$tailscale_key"
 
 write_env "$out_dir/hermes-web.env" \
-	DASHBOARD_USERNAME "$dash_user" \
-	DASHBOARD_PASSWORD "$dash_pass" \
+	HERMES_DASHBOARD_BASIC_AUTH_USERNAME "$dash_user" \
+	HERMES_DASHBOARD_BASIC_AUTH_PASSWORD "$dash_pass" \
 	OPENROUTER_API_KEY "$openrouter_key"
 
 printf 'render-quadlet-env: wrote %s/{tailscale,hermes-web}.env (0600)\n' "$out_dir"
