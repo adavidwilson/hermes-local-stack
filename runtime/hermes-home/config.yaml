@@ -19,26 +19,6 @@ display:
 model:
   default: deepseek/deepseek-v4.1-flash-1017
   provider: openrouter
-provider_routing:
-  # Keyed by the model slug in model.default above; change one, change both.
-  sort: "price"
-  data_collection: "deny"
-  models:
-    deepseek/deepseek-v4.1-flash-1017:
-      order:
-        - tenstorrent
-        - pearl-research
-        - cloudflare
-      ignore:
-        - ambient
-        - pareto-inference
-        - streamlake
-        - alibaba
-        - cohere
-        - baidu
-        - siliconflow
-        - deepseek
-        - novita
 agent:
   reasoning_effort: medium
   max_turns: 150
@@ -68,3 +48,6 @@ platform_toolsets:
     - web
 sessions:
   auto_prune: true
+provider_routing:
+  sort: price
+  data_collection: deny
