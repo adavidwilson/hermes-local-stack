@@ -56,3 +56,57 @@ sessions:
 provider_routing:
   sort: price
   data_collection: deny
+  order:
+    - pearl-research
+    - cloudflare
+    - tenstorrent
+    - sail-research
+auxiliary:
+  review:
+    extra_body:
+      provider:
+        order:
+          - pearl-research
+          - cloudflare
+          - tenstorrent
+        data_collection: deny
+  approval:
+    extra_body:
+      provider:
+        order:
+          - wafer
+          - sail-research
+          - cloudflare
+        data_collection: deny
+  title_generation:
+    extra_body:
+      provider:
+        order:
+          - wafer
+          - sail-research
+          - cloudflare
+        data_collection: deny
+  compression:
+    extra_body:
+      provider:
+        order:
+          - sail-research
+          - wafer
+          - pearl-research
+        data_collection: deny
+  vision:
+    extra_body:
+      provider:
+        order:
+          - sail-research
+          - wafer
+          - pearl-research
+        data_collection: deny
+  background_review:
+    extra_body:
+      provider:
+        order:
+          - pearl-research
+          - cloudflare
+          - tenstorrent
+        data_collection: deny
