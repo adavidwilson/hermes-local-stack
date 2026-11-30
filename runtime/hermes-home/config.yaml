@@ -10,7 +10,7 @@ webapp:
   # Must equal HERMES_PUBLIC_HOST in .env (rendered into caddy.env); check.sh
   # compares them. The sign-in callback and the Host/Origin guard are built from
   # this, so a name mismatch breaks sign-in rather than silently working.
-  public_url: https://hermes-tailscale.CHANGE_ME.ts.net
+  public_url: https://hermes-tailscale.taildd0d16.ts.net
 dashboard:
   # Only Caddy's forwarded headers are believed; Caddy connects over loopback.
   trusted_proxies:
@@ -35,7 +35,7 @@ plugins:
     - disk-cleanup
     - security-guidance
 stt:
-  enabled: false
+  enabled: true
 # Deliberately a subset of the built-in toolsets: no tts/video/image_gen/x_search.
 platform_toolsets:
   cli:
@@ -52,6 +52,7 @@ platform_toolsets:
     - skills
     - terminal
     - todo
+    - tts
     - vision
     - web
 sessions:
@@ -113,3 +114,33 @@ auxiliary:
           - cloudflare
           - tenstorrent
         data_collection: deny
+known_plugin_toolsets:
+  cli:
+    - a2a
+known_builtin_toolsets:
+  cli:
+    - browser
+    - clarify
+    - code_execution
+    - computer_use
+    - connections
+    - context_engine
+    - cronjob
+    - delegation
+    - discord
+    - discord_admin
+    - file
+    - image_gen
+    - kanban
+    - memory
+    - session_search
+    - skills
+    - stt
+    - terminal
+    - todo
+    - tts
+    - video
+    - video_gen
+    - vision
+    - web
+    - x_search
