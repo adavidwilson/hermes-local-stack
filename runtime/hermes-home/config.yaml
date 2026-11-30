@@ -1,12 +1,17 @@
 webapp:
   enabled: true
-  host: "0.0.0.0" # needed to accept requests to tailnet IPs
+  # Loopback only: hermes-caddy terminates TLS in this same network namespace and
+  # proxies to 127.0.0.1:9120, so 9120 is never reachable from the tailnet.
+  host: "127.0.0.1"
   port: 9120
-  # Use http://<machine>.<tailnet>:<port> replacing with your values
-  # Set TAILNET_ID in Hermes' .env, e.g.:
-  # `hermes config set TAILNET_ID <value>`
-  # Only needed for OIDC auth or specifying https
-  # public_url: http://hermes-tailscale.${TAILNET_ID}.ts.net:9120
+  # Must equal HERMES_PUBLIC_HOST in .env (rendered into caddy.env); check.sh
+  # compares them. The sign-in callback and the Host/Origin guard are built from
+  # this, so a name mismatch breaks sign-in rather than silently working.
+  public_url: https://hermes-tailscale.CHANGE_ME.ts.net
+dashboard:
+  # Only Caddy's forwarded headers are believed; Caddy connects over loopback.
+  trusted_proxies:
+    - "127.0.0.1"
 telemetry:
   shared_metrics:
     enabled: false

@@ -1,0 +1,38 @@
+[Unit]
+Description=Hermes TLS gateway (Caddy, rootless, shares the tailscale netns)
+# hermes-web must be healthy before the upstream exists; the tailscale sidecar
+# owns the namespace, so a sidecar restart must recreate us too.
+Requires=hermes-web.container
+After=hermes-web.container
+PartOf=hermes-tailscale.container
+
+[Container]
+ContainerName=hermes-caddy
+HostName=hermes-caddy
+Image=docker.io/library/caddy:2.11.9
+GlobalArgs=--runtime=crun
+# Public hostname only; no secret is passed to this container.
+EnvironmentFile=@REPO@/deploy/podman/env/caddy.env
+# Caddyfile is read-only. /data holds the local CA root and its certificates:
+# wipe it and every client that trusted the old root has to be re-trusted.
+Volume=@REPO@/deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+Volume=@REPO@/runtime/caddy-data:/data
+# 443 on the tailnet IP only. No PublishPort: the listener lives in the sidecar's
+# namespace, so nothing is bound on the host or LAN.
+Network=hermes-tailscale.container
+# Liveness only — `caddy version` proves the process runs. The admin API is off,
+# so there is no local endpoint to probe; nothing depends on this health state.
+HealthCmd=caddy version
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=10s
+LogDriver=journald
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStartSec=120
+
+[Install]
+WantedBy=default.target

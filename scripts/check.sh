@@ -16,7 +16,7 @@ config=$REPO_ROOT/runtime/hermes-home/config.yaml
 section() { awk -v key="$1:" '$0 ~ "^"key"$"{f=1;next} /^[^[:space:]#]/{f=0} f' "$config"; }
 
 # --- Units ---------------------------------------------------------------
-for f in hermes-stack.network hermes-tailscale.container hermes-web.container; do
+for f in hermes-stack.network hermes-tailscale.container hermes-web.container hermes-caddy.container; do
 	[ -f "$UNITS_DIR/$f" ] && ok "$f present" || bad "missing deploy/quadlet/$f"
 done
 
@@ -55,6 +55,12 @@ assert_line hermes-web.container 'Network=hermes-tailscale.container' \
 	'the gateway must share the tailscale network namespace'
 assert_line hermes-tailscale.container 'Network=hermes-stack.network' \
 	'the sidecar must join the stack network'
+# Caddy must live in the sidecar's namespace: 443 is only ever bound on the
+# tailnet IP, never on the host or LAN.
+assert_line hermes-caddy.container 'Network=hermes-tailscale.container' \
+	'the TLS gateway must share the tailscale network namespace'
+assert_line hermes-caddy.container 'Volume=@REPO@/runtime/caddy-data:/data' \
+	'the local CA root lives in /data; without it every client re-trusts a new root'
 grep -qx 'NetworkName=hermes-stack' "$UNITS_DIR/hermes-stack.network" \
 	&& ok 'network name is hermes-stack' \
 	|| warn 'hermes-stack.network does not set NetworkName=hermes-stack'
@@ -63,6 +69,57 @@ grep -qx 'NetworkName=hermes-stack' "$UNITS_DIR/hermes-stack.network" \
 for f in hermes-tailscale.container hermes-web.container; do
 	assert_line "$f" 'Notify=healthy' 'After= will not wait for healthy'
 done
+
+# --- TLS front -----------------------------------------------------------
+# hermes-caddy terminates TLS inside the sidecar's namespace and proxies to the
+# gateway over loopback, so the gateway must not also listen on the tailnet IP.
+webapp_host=$(section webapp | sed -n 's/^[[:space:]]*host:[[:space:]]*//p' | head -n 1 | tr -d '"')
+case $webapp_host in
+	127.0.0.1 | localhost) ok "webapp.host is loopback (only 443 is exposed on the tailnet)" ;;
+	*) bad "webapp.host is '${webapp_host:-unset}'; it must be 127.0.0.1 so 9120 is not reachable beside Caddy" ;;
+esac
+
+public_url=$(section webapp | sed -n 's/^[[:space:]]*public_url:[[:space:]]*//p' | head -n 1 | tr -d '"')
+case $public_url in
+	https://*) ok "webapp.public_url is https" ;;
+	'') bad "webapp.public_url is unset; sign-in callbacks and the Host guard are built from it" ;;
+	*) bad "webapp.public_url '${public_url}' is not https:// — browser features need a secure context" ;;
+esac
+case $public_url in
+	*CHANGE_ME*) warn "webapp.public_url still holds the CHANGE_ME placeholder" ;;
+esac
+
+public_host=${public_url#https://}
+public_host=${public_host%%/*}
+public_host=${public_host%:*}
+
+# A mismatch here is not a cosmetic problem: Caddy would serve a name the
+# Webapp's Host/Origin guard rejects, and sign-in would fail.
+if [ -f .env ]; then
+	env_host=$(sed -n 's/^[[:space:]]*\(export[[:space:]]*\)\{0,1\}HERMES_PUBLIC_HOST[[:space:]]*=[[:space:]]*//p' .env | tail -n 1)
+	case $env_host in \"*) env_host=${env_host#\"}; env_host=${env_host%\"} ;; \'*) env_host=${env_host#\'}; env_host=${env_host%\'} ;; esac
+	if [ -z "$env_host" ]; then
+		bad "HERMES_PUBLIC_HOST is missing from .env — the Caddy site address has no value"
+	elif [ -n "$public_host" ] && [ "$env_host" != "$public_host" ]; then
+		bad "HERMES_PUBLIC_HOST ($env_host) and webapp.public_url ($public_host) disagree; Caddy would serve a name the Webapp rejects"
+	else
+		ok "Caddy site address matches webapp.public_url"
+	fi
+else
+	skip "no .env — Caddy site address not cross-checked against webapp.public_url"
+fi
+
+if grep -qE '^[[:space:]]*tls internal[[:space:]]*$' "$REPO_ROOT/deploy/caddy/Caddyfile" 2>/dev/null; then
+	ok "Caddyfile uses the local CA (tls internal)"
+else
+	bad "deploy/caddy/Caddyfile does not use 'tls internal' — a public CA would need ACME and a real domain"
+fi
+
+if section dashboard | grep -q '127\.0\.0\.1'; then
+	ok "dashboard.trusted_proxies trusts loopback (Caddy)"
+else
+	warn "dashboard.trusted_proxies does not list 127.0.0.1; Caddy's X-Forwarded-Proto would be ignored"
+fi
 
 # Secrets stay out of the units.
 if grep -qE '^(Environment=)?(TAILSCALE_AUTHKEY|OPENROUTER_API_KEY|HERMES_DASHBOARD_BASIC_AUTH_PASSWORD)=' "$UNITS_DIR"/*.container; then
@@ -145,7 +202,7 @@ done < <(grep -ho 'scripts/[A-Za-z0-9_.-]*\.sh' README.md docs/*.md | sort -u)
 [ "$missing" = 0 ] && ok "every script referenced by README/docs exists"
 
 # Bind-mount sources must exist before the units start.
-for src in runtime/hermes-home runtime/tailscale-state runtime/hermes-home/home/.ssh; do
+for src in runtime/hermes-home runtime/tailscale-state runtime/caddy-data runtime/hermes-home/home/.ssh; do
 	[ -e "$src" ] || warn "bind source ${src} missing — run: bash scripts/install-quadlet.sh"
 done
 
@@ -164,7 +221,7 @@ fi
 # Env files are generated and git-ignored: absence is fine on a clean checkout, but
 # a present .env means they should be rendered.
 if [ -f .env ]; then
-	for envf in deploy/podman/env/tailscale.env deploy/podman/env/hermes-web.env; do
+	for envf in deploy/podman/env/tailscale.env deploy/podman/env/caddy.env deploy/podman/env/hermes-web.env; do
 		[ -f "$envf" ] && ok "$envf rendered" || warn "$envf missing — run: bash scripts/render-quadlet-env.sh"
 	done
 	if [ -f deploy/podman/env/hermes-web.env ]; then

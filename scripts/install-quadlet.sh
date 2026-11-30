@@ -93,9 +93,9 @@ runtime_dirs() {
 	gid=$(id -g)
 
 	install -d -m 755 runtime/hermes-home
-	install -d -m 700 runtime/tailscale-state runtime/hermes-home/home/.ssh
+	install -d -m 700 runtime/tailscale-state runtime/caddy-data runtime/hermes-home/home/.ssh
 
-	for path in runtime/hermes-home runtime/tailscale-state; do
+	for path in runtime/hermes-home runtime/tailscale-state runtime/caddy-data; do
 		if [ "$(stat -c %u "$path")" != "$uid" ]; then
 			die "$path is owned by uid $(stat -c %u "$path"), not $uid. Fix as root: sudo chown -R $uid:$gid $path (subuid files: podman unshare chown -R 0:0 $path)"
 		fi
@@ -199,21 +199,22 @@ install_units "$unit_dir"
 extra_workspace_dropin "$unit_dir"
 reload_systemd
 
-if podman ps --format '{{.Names}}' 2>/dev/null | grep -qE '^(hermes-web|hermes-tailscale)$'; then
+if podman ps --format '{{.Names}}' 2>/dev/null | grep -qE '^(hermes-web|hermes-tailscale|hermes-caddy)$'; then
 	warn "containers with these names are already running; restart the units to pick up new definitions"
 fi
 
 cat <<EOF
 
 Installed. Next:
-  systemctl --user start hermes-web.service      # pulls in tailscale
-  systemctl --user status hermes-web.service hermes-tailscale.service
-  journalctl --user -u hermes-web.service -n 50
+  systemctl --user start hermes-caddy.service      # pulls in web + tailscale
+  systemctl --user status hermes-caddy.service hermes-web.service hermes-tailscale.service
+  journalctl --user -u hermes-caddy.service -n 50
 
-hermes-web does not start until tailscale is healthy (Notify=healthy).
+hermes-caddy does not start until hermes-web is healthy, which does not start
+until tailscale is healthy (Notify=healthy).
 EOF
 
 if $start; then
-	systemctl --user start hermes-web.service
-	ok "started hermes-web.service"
+	systemctl --user start hermes-caddy.service
+	ok "started hermes-caddy.service"
 fi

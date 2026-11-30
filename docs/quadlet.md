@@ -1,8 +1,8 @@
 # Quadlet deployment
 
-Two containers and one network, all owned by the invoking user's systemd session. This
-file is the single reference: units, ownership mapping, env-file format, ports, and the
-failure modes that have already happened here.
+Three containers and one network, all owned by the invoking user's systemd session. This
+file is the single reference: units, TLS, ownership mapping, env-file format, ports, and
+the failure modes that have already happened here.
 
 ## Layout
 
@@ -11,8 +11,12 @@ deploy/quadlet/
   hermes-stack.network        NetworkName=hermes-stack
   hermes-tailscale.container  Tailscale sidecar, userspace mode
   hermes-web.container        gateway, shares tailscale's netns
+  hermes-caddy.container      TLS gateway, shares tailscale's netns
+deploy/caddy/
+  Caddyfile                   the only TLS/certificate configuration
 deploy/podman/env/            generated, git-ignored, 0600
   tailscale.env
+  caddy.env
   hermes-web.env
 ```
 
@@ -23,12 +27,14 @@ deploy/podman/env/            generated, git-ignored, 0600
 
 | Port | Defined in | Purpose |
 |---|---|---|
-| 9120 | `runtime/hermes-home/config.yaml` (`webapp.port`) | Webapp, relayed by `tailscale serve` |
+| 443 | `deploy/caddy/Caddyfile` (site address) | HTTPS, on the tailnet IP only |
+| 9120 | `runtime/hermes-home/config.yaml` (`webapp.port`) | Webapp, loopback only behind Caddy |
 | 8642 | `deploy/quadlet/hermes-web.container` (`HealthCmd`) | Gateway health endpoint |
 | 9222 | host Chrome, `scripts/brave.sh` | CDP endpoint for browser automation |
 
-Changing the Webapp port means editing `config.yaml` and the serve rule; no unit
-hardcodes it.
+No unit publishes a port with `PublishPort=`: every listener lives in the Tailscale
+network namespace, so nothing is bound on the host or LAN. Nothing listens on 80 —
+`auto_https disable_redirects` keeps Caddy from opening it.
 
 ## Units
 
@@ -40,22 +46,71 @@ hardcodes it.
 ### hermes-tailscale.container
 
 `TS_USERSPACE=true` is the only mode that works rootless without `NET_ADMIN` or
-`/dev/net/tun`. Userspace networking does not forward inbound TCP on its own: inbound
-access is `tailscale serve`, relaying inside `tailscaled`. State lives in
+`/dev/net/tun`. It joins the stack network, so it takes part in outbound traffic, and it
+owns the network namespace the other two containers join. State lives in
 `runtime/tailscale-state`.
+
+No `tailscale serve` or `tailscale funnel` rule is configured, and none is needed: the
+tailnet is a routable L3 network, so a peer connects straight to the tailnet IP on 443.
+`serve` would only reintroduce a terminating proxy in front of Caddy — see
+[TLS](#tls).
 
 ### hermes-web.container
 
 `Requires=` + `After=` gate startup on Tailscale becoming healthy. `PartOf=` restarts the
 gateway whenever Tailscale restarts, because the gateway lives in Tailscale's network
-namespace.
+namespace. `webapp.host` is `127.0.0.1`, so the gateway is not reachable beside Caddy.
+
+### hermes-caddy.container
+
+Same namespace and same `PartOf=`, plus `Requires=` + `After=` on `hermes-web.container`
+so the upstream exists before the proxy starts. The `Caddyfile` is mounted read-only;
+`runtime/caddy-data` holds the CA and the issued certificates. The healthcheck is
+`caddy version` — a liveness probe, since the admin API is disabled (`admin off`) and
+nothing depends on this unit's health.
+
+## TLS
+
+`tls internal` makes Caddy issue from its **embedded local CA**. The first start
+generates a root, then Caddy issues a short-lived leaf for the configured name and
+rotates it on its own. No ACME account, no domain, no port 80, no renewal cron, and no
+certificate-transparency entry: the name never leaves the tailnet.
+
+The site address comes from `HERMES_PUBLIC_HOST`, which
+`scripts/render-quadlet-env.sh` renders into `deploy/podman/env/caddy.env`. It must be a
+bare hostname and must equal the host in `webapp.public_url`; `scripts/check.sh` enforces
+both. An unset variable falls back to `unset.invalid` rather than failing with Caddy's
+cryptic "server block without any key" parse error, so a missing env file shows up as a
+certificate for `unset.invalid`.
+
+The root is a file on disk, not a service setting:
+
+```bash
+runtime/caddy-data/caddy/pki/authorities/local/root.crt
+```
+
+Trust it once per client. On Linux the system store covers most tools:
+
+```bash
+sudo trust anchor --store runtime/caddy-data/caddy/pki/authorities/local/root.crt
+```
+
+Firefox keeps its own store and needs its own import even after that. On iOS, install the
+profile and then enable it under Settings → General → About → Certificate Trust
+Settings; on Android, import it as a CA certificate. Chrome on Linux reads NSS
+(`~/.pki/nssdb`), which `trust anchor` does not update — import with `certutil -A` if
+Chrome still warns.
+
+Rotating or losing `runtime/caddy-data` replaces the root, and every trusted client
+starts failing until it is re-trusted. It is part of the backup set for that reason.
 
 ## Ownership
 
 `UserNS=keep-id:uid=10000,gid=10000` maps *your host user* onto the image's internal
 `hermes` UID (10000 in v0.23.3). That single mapping is the whole ownership fix: container
 UID 10000 **is** your host UID, so everything `hermes` writes under `/opt/data` lands
-host-owned without any remap.
+host-owned without any remap. `hermes-caddy` needs none of this: it runs as container root
+under the default rootless mapping, so its `/data` files land owned by you.
 
 - Bare `UserNS=keep-id` maps your UID to container **1000** and leaves `hermes` at 10000.
   UID 10000 is then outside the mapping and resolves through `/etc/subuid`
@@ -68,7 +123,8 @@ host-owned without any remap.
   moving `hermes` off the UID the mapping is pinned to and back into the subuid range.
 - `GlobalArgs=--runtime=crun` is required because `keep-id` creates an unprivileged user
   namespace and `runc` cannot mount `sysfs` there (`error mounting "sysfs": operation not
-  permitted`). `crun` bind-mounts the host's `/sys`.
+  permitted`). `crun` bind-mounts the host's `/sys`. The other two units pin it for
+  consistency.
 
 Verify on a running container:
 
@@ -87,6 +143,7 @@ every secret into every container.
 | File | Keys |
 |---|---|
 | `tailscale.env` | `TS_AUTHKEY` |
+| `caddy.env` | `HERMES_PUBLIC_HOST` (no secret) |
 | `hermes-web.env` | `HERMES_DASHBOARD_BASIC_AUTH_USERNAME`, `HERMES_DASHBOARD_BASIC_AUTH_PASSWORD`, `OPENROUTER_API_KEY` |
 
 Quadlet's `EnvironmentFile=` becomes `podman --env-file`, and Podman takes each value
@@ -102,33 +159,35 @@ read by the `openrouter` provider named in `config.yaml`.
 bash scripts/install-quadlet.sh --dry-run   # render, substitute paths, run the generator
 bash scripts/install-quadlet.sh             # install into ~/.config/containers/systemd
 loginctl enable-linger "$USER"
-systemctl --user start hermes-web.service
+systemctl --user start hermes-caddy.service
 ```
 
 The installer refuses runtime directories owned by another UID (including subuid
-leftovers), creates `runtime/hermes-home`, `runtime/tailscale-state` and
-`runtime/hermes-home/home/.ssh`, checks that the pinned image's `hermes` account is UID
-10000, and adds an optional `HERMES_EXTRA_WORKSPACE` drop-in. Units are generated with
+leftovers), creates `runtime/hermes-home`, `runtime/tailscale-state`, `runtime/caddy-data`
+and `runtime/hermes-home/home/.ssh`, checks that the pinned image's `hermes` account is
+UID 10000, and adds an optional `HERMES_EXTRA_WORKSPACE` drop-in. Units are generated with
 absolute paths, so re-run it after editing a unit.
 
 ## Operate
 
 ```bash
-systemctl --user status hermes-web.service hermes-tailscale.service
-systemctl --user restart hermes-web.service        # after config.yaml edits
-journalctl --user -u hermes-web -u hermes-tailscale -f
-bash scripts/check.sh                              # invariants + generator dry-run
+systemctl --user status hermes-caddy.service hermes-web.service hermes-tailscale.service
+systemctl --user restart hermes-caddy.service     # after Caddyfile edits
+systemctl --user restart hermes-web.service       # after config.yaml edits
+journalctl --user -u hermes-caddy -u hermes-web -u hermes-tailscale -f
+bash scripts/check.sh                             # invariants + generator dry-run
 ```
 
-The Webapp is reached through `tailscale serve` on the tailnet, using the basic-auth
-credentials from `.env`.
+The Webapp is reached at `https://$HERMES_PUBLIC_HOST` over the tailnet, using the
+basic-auth credentials from `.env`.
 
 ## Backup
 
 ```bash
-rsync -a runtime/hermes-home/ runtime/hermes-home-backup-$(date +%Y%m%d%H%M%S)/
-# Restore: rsync -a runtime/hermes-home-backup-<ts>/ runtime/hermes-home/
-#          && systemctl --user restart hermes-web
+rsync -a runtime/hermes-home/ runtime/caddy-data/ runtime/backup-$(date +%Y%m%d%H%M%S)/
+# Restore: rsync -a runtime/backup-<ts>/hermes-home/ runtime/hermes-home/
+#          rsync -a runtime/backup-<ts>/caddy-data/ runtime/caddy-data/
+#          && systemctl --user restart hermes-caddy
 ```
 
 ## Caveats
@@ -145,6 +204,12 @@ rsync -a runtime/hermes-home/ runtime/hermes-home-backup-$(date +%Y%m%d%H%M%S)/
 - **`Network=<unit>.container` ordering** is broken before Podman 5.4; pin ≥ 5.4.
 - **Podman 6 quadlet install layout changed.** Copying units into
   `~/.config/containers/systemd/` avoids depending on `podman quadlet install`.
+- **The CA root is state, not configuration.** `runtime/caddy-data` regenerates on first
+  start; deleting it issues a new root and every client must re-trust it.
+- **Binding 443 needs `CAP_NET_BIND_SERVICE` in the netns' user namespace.** Usually
+  available to rootless container root; see Troubleshooting.
+- **`tailscale serve` must stay off 443** while Caddy holds it. Enabling Tailscale HTTPS
+  later would collide with, and re-terminate in front of, this listener.
 
 ## Troubleshooting
 
@@ -167,8 +232,26 @@ rsync -a runtime/hermes-home/ runtime/hermes-home-backup-$(date +%Y%m%d%H%M%S)/
   10000 unmapped → 109999) or a `HERMES_UID`/`HERMES_GID` value in the rendered env file
   triggering `usermod`. Fix the unit or env and repair ownership with
   `podman unshare chown -R 0:0 runtime/hermes-home`.
-- **Webapp unreachable on the tailnet** — `podman exec hermes-tailscale tailscale serve
-  status` must show the `:9120` rule; re-check `TAILSCALE_AUTHKEY` in `.env`.
+- **Certificate warning in the browser** — the client does not trust
+  `runtime/caddy-data/caddy/pki/authorities/local/root.crt`, or it trusted an older root
+  that was regenerated. Import the current root; for a name mismatch, compare the name in
+  the certificate (`openssl s_client` or the browser's certificate viewer) with
+  `HERMES_PUBLIC_HOST`.
+- **Certificate for `unset.invalid`** — `deploy/podman/env/caddy.env` is missing or empty.
+  Run `bash scripts/render-quadlet-env.sh` and restart `hermes-caddy`.
+- **`hermes-caddy` fails with `bind: permission denied` on :443** — the netns refuses
+  unprivileged port 443. Check the namespace's floor with
+  `podman unshare --rootless-netns sysctl net.ipv4.ip_unprivileged_port_start`, then
+  either add `Sysctl=net.ipv4.ip_unprivileged_port_start=0` to `hermes-caddy.container`
+  or move the listener to `:8443` in the `Caddyfile` and include the port in
+  `HERMES_PUBLIC_HOST` **and** `webapp.public_url`.
+- **502 from Caddy** — `hermes-web` is not healthy or `webapp.host` is not `127.0.0.1`;
+  check `podman exec hermes-caddy wget -qO- http://127.0.0.1:9120/` and
+  `systemctl --user status hermes-web.service`.
+- **Webapp unreachable on the tailnet** — confirm the sidecar is up
+  (`podman exec hermes-tailscale tailscale status`) and that 443 is listening inside its
+  namespace (`podman exec hermes-tailscale ss -ltn`); re-check `TAILSCALE_AUTHKEY` in
+  `.env`.
 - **401 / model errors from OpenRouter** — `OPENROUTER_API_KEY` is missing or stale in
   `deploy/podman/env/hermes-web.env`; re-run `scripts/render-quadlet-env.sh` and restart
   the unit. The slug in `config.yaml` must match its `provider_routing.models` entry, and

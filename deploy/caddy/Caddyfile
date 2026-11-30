@@ -1,0 +1,38 @@
+# Hermes TLS gateway.
+#
+# The site address is the only thing that varies per install: it comes from
+# deploy/podman/env/caddy.env (HERMES_PUBLIC_HOST, rendered from .env), so the
+# name is configured in one place. Bare hostname only — no scheme, no port.
+#
+# `tls internal` uses Caddy's embedded local CA. The leaf is issued and rotated
+# locally: nothing is validated over the network, no ACME account exists, and no
+# name reaches a public certificate-transparency log. Clients must trust the root
+# Caddy writes to /data/caddy/pki/authorities/local/root.crt; see
+# docs/quadlet.md#tls.
+{
+	# Nothing listens on :80 in the tailnet namespace, and a redirect site would
+	# add a second privileged-port bind that can fail on a rootless netns.
+	auto_https disable_redirects
+	# No admin API: it would be reachable on the shared loopback from hermes-web.
+	admin off
+}
+
+# `{$HERMES_PUBLIC_HOST:unset.invalid}` has a placeholder default on purpose: an
+# unset variable otherwise fails as a cryptic "server block without any key" parse
+# error. With it, a missing caddy.env shows up as a certificate for
+# `unset.invalid` instead — loud in the browser and in `journalctl`.
+{$HERMES_PUBLIC_HOST:unset.invalid} {
+	tls internal
+	encode zstd gzip
+
+	# hermes-web binds 127.0.0.1:9120 in this same network namespace.
+	reverse_proxy 127.0.0.1:9120 {
+		# The Webapp streams responses; do not buffer them.
+		flush_interval -1
+	}
+
+	log {
+		output stderr
+		format console
+	}
+}

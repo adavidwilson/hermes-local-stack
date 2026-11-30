@@ -4,6 +4,10 @@ runtime/hermes-home/**
 
 runtime/tailscale-state/
 
+# Caddy's local CA root and issued certificates. Losing this invalidates every
+# client that trusted the old root, so back it up with hermes-home.
+runtime/caddy-data/
+
 # Generated per-service env files (podman --env-file format, 0600).
 deploy/podman/env/
 

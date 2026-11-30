@@ -77,11 +77,22 @@ dash_pass=$(require HERMES_DASHBOARD_BASIC_AUTH_PASSWORD)
 tailscale_key=$(require TAILSCALE_AUTHKEY)
 openrouter_key=$(require OPENROUTER_API_KEY)
 
+# The Caddy site address must be a bare hostname: a scheme or port in the site
+# address makes Caddy treat it as a different kind of site block, and a trailing
+# slash produces a name no certificate can match.
+public_host=$(require HERMES_PUBLIC_HOST)
+case $public_host in
+	*/*|*:*|*' '*|*'@'*)
+		die "HERMES_PUBLIC_HOST must be a bare hostname (no scheme, port, path or spaces); got '$public_host'"
+		;;
+esac
+
 install -d -m 700 "$out_dir"
 write_env "$out_dir/tailscale.env" TS_AUTHKEY "$tailscale_key"
+write_env "$out_dir/caddy.env" HERMES_PUBLIC_HOST "$public_host"
 write_env "$out_dir/hermes-web.env" \
 	HERMES_DASHBOARD_BASIC_AUTH_USERNAME "$dash_user" \
 	HERMES_DASHBOARD_BASIC_AUTH_PASSWORD "$dash_pass" \
 	OPENROUTER_API_KEY "$openrouter_key"
 
-ok "wrote $out_dir/{tailscale,hermes-web}.env (0600)"
+ok "wrote $out_dir/{tailscale,caddy,hermes-web}.env (0600)"
