@@ -90,6 +90,13 @@ A pre-existing `*:*` or `tcp:*` grant also covers 443 and anything else; narrow 
 owns the network namespace Caddy joins (and the fixed `10.89.71.2` on `hermes-stack`). State
 lives in `runtime/tailscale-state`.
 
+`TS_HOSTNAME=hermes-tailscale` pins the tailnet node name, and `TS_AUTH_ONCE=true` logs in
+only when the persisted state is not already authenticated (the image default
+re-authenticates on every container start). Both exist because MagicDNS records and the
+Caddy certificate follow the node name: a re-registration that lands as
+`hermes-tailscale-1`, or a container that boots unauthenticated, breaks every peer's
+`https://hermes-tailscale.<tailnet>.ts.net` while the host still looks fine.
+
 No `tailscale serve` or `tailscale funnel` rule is configured, and none is needed: the
 tailnet is a routable L3 network, so a peer connects straight to the tailnet IP on 443.
 `serve` would only reintroduce a terminating proxy in front of Caddy — see
@@ -304,6 +311,21 @@ rsync -a runtime/hermes-home/ runtime/caddy-data/ runtime/backup-$(date +%Y%m%d%
   either add `Sysctl=net.ipv4.ip_unprivileged_port_start=0` to `hermes-caddy.container`
   or move the listener to `:8443` in the `Caddyfile` and include the port in
   `HERMES_PUBLIC_HOST` **and** `webapp.public_url`.
+- **`ERR_NAME_NOT_RESOLVED` on a peer (the name, not the connection, fails)** — MagicDNS
+  has no record for that FQDN. Ask the node what name it actually holds:
+  `podman exec hermes-tailscale tailscale status --json | grep -E '"DNSName"|"HostName"'`.
+  If it answers `hermes-tailscale-1.<tailnet>.ts.net`, the sidecar re-registered as a new
+  machine and the old node is still in the admin console: delete the stale machine (or
+  rename the live one back) and confirm with `tailscale status` on the phone. On the
+  device, check that MagicDNS/"Use Tailscale DNS" is on and no DNS profile overrides it.
+  Not `config.yaml` and not Caddy — `public_url` and the certificate only matter once the
+  name resolves.
+- **The sidecar does not log in after a state loss** — `TS_AUTH_ONCE=true` means it will
+  not authenticate again on its own. If `runtime/tailscale-state` was wiped or the node
+  was deleted from the tailnet, re-auth once:
+  `podman exec hermes-tailscale tailscale login --authkey=<key>` (or stop the unit, empty
+  the state dir, and start it). Without that it boots unauthenticated and every peer gets
+  `ERR_NAME_NOT_RESOLVED`.
 - **`http://<node>:9120` still answers** — the gateway is still sharing the sidecar's
   namespace. `webapp.host` cannot fix that (see [Ports](#ports)): `hermes-web` must run in
   its own namespace (`Network=hermes-stack.network`, no `PartOf=hermes-tailscale`).

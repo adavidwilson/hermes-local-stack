@@ -12,6 +12,14 @@ EnvironmentFile=@REPO@/deploy/podman/env/tailscale.env
 # reach them directly on the tailnet IP (443). No `tailscale serve` rule is used.
 Environment=TS_STATE_DIR=/var/lib/tailscale
 Environment=TS_USERSPACE=true
+# The tailnet name must not drift: MagicDNS records follow the node name, and a
+# re-registration under a suffixed name (hermes-tailscale-1) silently kills the
+# FQDN every peer and certificate uses.
+Environment=TS_HOSTNAME=hermes-tailscale
+# Log in only when the persisted state is not already authenticated. The default
+# (false) re-authenticates on every container start, which is how a stale or
+# ephemeral auth key turns each restart into a new node.
+Environment=TS_AUTH_ONCE=true
 Volume=@REPO@/runtime/tailscale-state:/var/lib/tailscale
 Network=hermes-stack.network
 # Fixed address: this namespace owns Caddy, so it is also the source address the
