@@ -1,20 +1,21 @@
 webapp:
   enabled: true
-  # 127.0.0.2, not 127.0.0.1. In userspace networking mode, tsnet's netstack
-  # rewrites a peer's dial to <node>:<port> into 127.0.0.1:<port>
-  # (wgengine/netstack.go, `case isTailscaleIP: dialIP = ipv4Loopback`), so a
-  # listener on 127.0.0.1 is reachable from the whole tailnet. 127/8 is still
-  # local to this namespace, so Caddy reaches it and peers do not.
-  host: "127.0.0.2"
+  # The gateway has its own network namespace now, so 0.0.0.0 means "the private
+  # hermes-stack bridge" and nothing else — 9120 is not a tailnet port. Do not
+  # use 127.0.0.1: Caddy cannot reach another namespace's loopback.
+  # (127.0.0.2 and other loopback aliases are invalid: the Webapp accepts only
+  # 127.0.0.1/::1/localhost, 0.0.0.0/::, or a non-loopback address.)
+  host: "0.0.0.0"
   port: 9120
   # Must equal HERMES_PUBLIC_HOST in .env (rendered into caddy.env); check.sh
   # compares them. The sign-in callback and the Host/Origin guard are built from
   # this, so a name mismatch breaks sign-in rather than silently working.
   public_url: https://hermes-tailscale.taildd0d16.ts.net
 dashboard:
-  # Only Caddy's forwarded headers are believed; Caddy connects over loopback.
+  # Caddy runs in hermes-tailscale's namespace, so its requests arrive from that
+  # container's fixed address on the stack network.
   trusted_proxies:
-    - "127.0.0.1"
+    - "10.89.71.2"
 telemetry:
   shared_metrics:
     enabled: false

@@ -51,8 +51,16 @@ assert_line hermes-web.container 'User=0' \
 	'the image s6 bootstrap guard rejects --user 1000'
 assert_line hermes-web.container 'GlobalArgs=--runtime=crun' \
 	'runc cannot mount sysfs inside a keep-id userns (error mounting "sysfs": operation not permitted)'
-assert_line hermes-web.container 'Network=hermes-tailscale.container' \
-	'the gateway must share the tailscale network namespace'
+assert_line hermes-web.container 'Network=hermes-stack.network' \
+	'the gateway must have its own namespace on the private stack network'
+# Sharing the sidecar's namespace is what made 9120 a tailnet port: userspace
+# netstack dials the node's own services on a peer's behalf, so a bind there is
+# reachable from the tailnet whatever address it names.
+if grep -qx 'Network=hermes-tailscale.container' "$UNITS_DIR/hermes-web.container"; then
+	bad "hermes-web.container shares the tailscale netns; 9120 would be reachable from the tailnet"
+else
+	ok "hermes-web has its own network namespace (9120 is not a tailnet port)"
+fi
 assert_line hermes-tailscale.container 'Network=hermes-stack.network' \
 	'the sidecar must join the stack network'
 # Caddy must live in the sidecar's namespace: 443 is only ever bound on the
@@ -72,34 +80,45 @@ done
 
 # --- TLS front -----------------------------------------------------------
 # hermes-caddy terminates TLS inside the sidecar's namespace and proxies to the
-# gateway on 127.0.0.2 — local to that namespace, but outside the address
-# netstack rewrites peer dials to, so 9120 is not a tailnet port.
+# gateway on loopback. Nothing bound in that namespace is private: userspace
+# netstack dials the node's own services on a peer's behalf, so the ACL is what
+# keeps 9120 off the tailnet.
 webapp_host=$(section webapp | sed -n 's/^[[:space:]]*host:[[:space:]]*//p' | head -n 1 | tr -d '"')
 webapp_port=$(section webapp | sed -n 's/^[[:space:]]*port:[[:space:]]*//p' | head -n 1 | tr -d '"')
-# Userspace networking means 127.0.0.1 is NOT private: netstack rewrites a peer's
-# dial to <node>:<port> into 127.0.0.1:<port> (wgengine/netstack.go), so anything
-# on loopback is reachable on that port from the tailnet. This is the bug that
-# made http://<node>:9120 work after "loopback-only" was configured.
+# webapp.host accepts only 127.0.0.1/::1/localhost, 0.0.0.0/::, or one non-loopback
+# address of this machine (gateway/webapp_listener.py: _local_only, _is_wildcard,
+# _specific_address). Anything else disables the Webapp entirely and Caddy answers
+# 502 — that is how 127.0.0.2 failed. The wildcard is correct here because the
+# gateway has its own namespace; 127.0.0.1 would also be unreachable by Caddy and
+# would skip the sign-in gate.
 case $webapp_host in
-	0.0.0.0 | '' | '::')
-		bad "webapp.host '${webapp_host:-unset}' binds the whole namespace, tailnet side included" ;;
-	127.0.0.1 | localhost)
-		bad "webapp.host $webapp_host is reachable from the tailnet: netstack rewrites peer dials to 127.0.0.1. Use 127.0.0.2" ;;
+	0.0.0.0 | '::')
+		ok "webapp.host is the wildcard: sign-in gate on, bounded to the private stack network" ;;
+	127.0.0.1 | '::1' | localhost)
+		bad "webapp.host $webapp_host is local-only for the Webapp (no sign-in gate) and still reachable from the tailnet; use 0.0.0.0" ;;
 	127.*)
-		ok "webapp.host $webapp_host is local to the namespace but outside the netstack rewrite target" ;;
+		bad "webapp.host $webapp_host is not a valid bind — the Webapp turns itself off and Caddy returns 502" ;;
 	*)
-		ok "webapp.host $webapp_host" ;;
+		ok "webapp.host $webapp_host is a specific address (auth on, not a netstack rewrite target)" ;;
 esac
 
-# The proxy target and the bind must be the same address and port, or Caddy
-# silently 502s (or worse, proxies to whatever else holds the port).
-proxy_target=$(sed -n 's/^[[:space:]]*reverse_proxy[[:space:]]*\([^ {]*\).*/\1/p' "$REPO_ROOT/deploy/caddy/Caddyfile" | head -n 1)
+# The Caddyfile must proxy to the gateway's fixed address on the stack network,
+# and the gateway must trust exactly that address as its proxy.
+gateway_ip=$(sed -n 's/^IP=//p' "$UNITS_DIR/hermes-web.container" | head -n1)
+proxy_ip=$(sed -n 's/^IP=//p' "$UNITS_DIR/hermes-tailscale.container" | head -n1)
+proxy_target=$(sed -n 's/^[[:space:]]*reverse_proxy[[:space:]]*\([^ {]*\).*/\1/p' "$REPO_ROOT/deploy/caddy/Caddyfile" | head -n1)
 if [ -z "$proxy_target" ]; then
 	bad "deploy/caddy/Caddyfile has no reverse_proxy target"
-elif [ "$proxy_target" = "${webapp_host}:${webapp_port}" ]; then
-	ok "Caddyfile proxies to the Webapp bind (${proxy_target})"
+elif [ "$proxy_target" = "${gateway_ip}:${webapp_port}" ]; then
+	ok "Caddyfile proxies to the gateway (${proxy_target})"
 else
-	bad "Caddyfile proxies to ${proxy_target} but webapp.host:port is ${webapp_host}:${webapp_port}"
+	bad "Caddyfile proxies to ${proxy_target} but hermes-web is IP=${gateway_ip:-unset} port ${webapp_port}"
+fi
+
+if [ -n "$proxy_ip" ] && section dashboard | grep -q "[\"']\\?${proxy_ip}[\"']\\?"; then
+	ok "dashboard.trusted_proxies includes the Caddy source address ($proxy_ip)"
+else
+	bad "dashboard.trusted_proxies does not include ${proxy_ip:-the proxy IP}; Caddy's X-Forwarded-Proto would be ignored"
 fi
 
 public_url=$(section webapp | sed -n 's/^[[:space:]]*public_url:[[:space:]]*//p' | head -n 1 | tr -d '"')
@@ -136,12 +155,6 @@ if grep -qE '^[[:space:]]*tls internal[[:space:]]*$' "$REPO_ROOT/deploy/caddy/Ca
 	ok "Caddyfile uses the local CA (tls internal)"
 else
 	bad "deploy/caddy/Caddyfile does not use 'tls internal' — a public CA would need ACME and a real domain"
-fi
-
-if section dashboard | grep -q '127\.0\.0\.1'; then
-	ok "dashboard.trusted_proxies trusts loopback (Caddy)"
-else
-	warn "dashboard.trusted_proxies does not list 127.0.0.1; Caddy's X-Forwarded-Proto would be ignored"
 fi
 
 # Secrets stay out of the units.

@@ -1,3 +1,9 @@
 [Network]
 # Keep a short, stable name instead of Quadlet's default systemd-hermes-stack.
 NetworkName=hermes-stack
+# Pinned so the containers can hold fixed addresses: Caddy's source address
+# (hermes-tailscale, .2) is what the Webapp sees as its trusted proxy, and the
+# gateway (.3) is what the Caddyfile proxies to. Changing this requires deleting
+# the existing network first: podman network rm hermes-stack
+Subnet=10.89.71.0/24
+Gateway=10.89.71.1

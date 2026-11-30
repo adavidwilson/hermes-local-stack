@@ -14,6 +14,9 @@ Environment=TS_STATE_DIR=/var/lib/tailscale
 Environment=TS_USERSPACE=true
 Volume=@REPO@/runtime/tailscale-state:/var/lib/tailscale
 Network=hermes-stack.network
+# Fixed address: this namespace owns Caddy, so it is also the source address the
+# Webapp sees for forwarded requests (dashboard.trusted_proxies).
+IP=10.89.71.2
 HealthCmd=tailscale status
 HealthInterval=10s
 HealthTimeout=5s

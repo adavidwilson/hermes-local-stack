@@ -1,9 +1,9 @@
 [Unit]
 Description=Hermes web gateway (rootless, s6 image)
-Requires=hermes-tailscale.container
-After=hermes-tailscale.container
-# Shares tailscale's network namespace: a tailscale restart must recreate us.
-PartOf=hermes-tailscale.container
+# Own network namespace on the private stack network. Nothing bound here is
+# reachable from the tailnet: tsnet's netstack dials services inside the
+# sidecar's namespace, and 9120 does not exist there. Caddy routes to this
+# container by address. See docs/quadlet.md#ports.
 
 [Container]
 ContainerName=hermes-web
@@ -15,7 +15,10 @@ User=0
 GlobalArgs=--runtime=crun
 EnvironmentFile=@REPO@/deploy/podman/env/hermes-web.env
 Volume=@REPO@/runtime/hermes-home:/opt/data
-Network=hermes-tailscale.container
+Network=hermes-stack.network
+# Fixed so the Caddyfile and dashboard.trusted_proxies can name it literally;
+# the subnet is pinned in hermes-stack.network for the same reason.
+IP=10.89.71.3
 HealthCmd=curl -fsS --max-time 3 http://127.0.0.1:8642/health
 HealthInterval=10s
 HealthTimeout=5s

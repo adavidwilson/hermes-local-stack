@@ -3,7 +3,9 @@ Description=Hermes TLS gateway (Caddy, rootless, shares the tailscale netns)
 # hermes-web must be healthy before the upstream exists; the tailscale sidecar
 # owns the namespace, so a sidecar restart must recreate us too.
 Requires=hermes-web.container
+Requires=hermes-tailscale.container
 After=hermes-web.container
+After=hermes-tailscale.container
 PartOf=hermes-tailscale.container
 
 [Container]

@@ -10,7 +10,7 @@ the failure modes that have already happened here.
 deploy/quadlet/
   hermes-stack.network        NetworkName=hermes-stack
   hermes-tailscale.container  Tailscale sidecar, userspace mode
-  hermes-web.container        gateway, shares tailscale's netns
+  hermes-web.container        gateway, own netns on the stack network
   hermes-caddy.container      TLS gateway, shares tailscale's netns
 deploy/caddy/
   Caddyfile                   the only TLS/certificate configuration
@@ -27,34 +27,54 @@ deploy/podman/env/            generated, git-ignored, 0600
 
 | Port | Defined in | Purpose |
 |---|---|---|
-| 443 | `deploy/caddy/Caddyfile` (site address) | HTTPS, on the tailnet IP only |
-| 9120 | `runtime/hermes-home/config.yaml` (`webapp.port`) | Webapp, bound to 127.0.0.2 in the sidecar's namespace — not a tailnet port |
-| 8642 | `deploy/quadlet/hermes-web.container` (`HealthCmd`) | Gateway health endpoint |
+| 443 | `deploy/caddy/Caddyfile` (site address) | HTTPS, in the sidecar's namespace — the only tailnet port |
+| 9120 | `runtime/hermes-home/config.yaml` (`webapp.port`) | Webapp, on `10.89.71.3` on the private stack network |
+| 8642 | `deploy/quadlet/hermes-web.container` (`HealthCmd`) | Gateway API, same namespace — not a tailnet port |
 | 9222 | host Chrome, `scripts/brave.sh` | CDP endpoint for browser automation |
 
-No unit publishes a port with `PublishPort=`: every listener lives in the Tailscale
-network namespace, so nothing is bound on the host or LAN. Nothing listens on 80 —
-`auto_https disable_redirects` keeps Caddy from opening it.
+No unit publishes a port with `PublishPort=`, so nothing is bound on the host or LAN.
+Nothing listens on 80 — `auto_https disable_redirects` keeps Caddy from opening it.
 
-**Loopback in that namespace is not private.** With `TS_USERSPACE=true` there is no
-`tailscale0` interface; `tailscaled` terminates each inbound connection in its own
-netstack and dials the service itself, rewriting a connection to this node's own tailnet
-IP to `127.0.0.1` (`wgengine/netstack.go`, `case isTailscaleIP: dialIP = ipv4Loopback`).
-A service bound to `127.0.0.1:<port>` is therefore reachable from every peer allowed to
-open `<port>` — which is why `:9120` worked while `webapp.host` said `127.0.0.1`. The
-gateway binds **127.0.0.2** instead: still local to the namespace, so Caddy reaches it,
-but not the rewritten address, so a peer's dial finds nothing.
+**Why 9120 is not a tailnet port.** With `TS_USERSPACE=true` there is no `tailscale0`
+interface: `tailscaled` terminates each inbound connection in its own netstack and dials
+the service itself, rewriting a connection to this node's tailnet IP to `127.0.0.1`
+(`wgengine/netstack.go`, `case isTailscaleIP: dialIP = ipv4Loopback`). Anything listening
+*inside that namespace* is therefore reachable from every peer allowed to open the port —
+which is why `:9120` answered while the gateway shared the namespace. Keeping the
+namespace is the only way to be behind that rewrite, so the gateway no longer shares it:
+`hermes-web` runs in its own namespace on the private `hermes-stack` bridge, and 9120
+does not exist in the sidecar's namespace at all. Caddy reaches it over the bridge.
 
-This applies to every listener in that namespace, not just 9120: the gateway's health/API
-port (`8642`) is reachable the same way. Close the class of problem with a tailnet ACL
-rather than trusting a bind address — grant `<node>:443` and nothing else:
+The addresses are pinned rather than assigned, because both the `Caddyfile` and
+`dashboard.trusted_proxies` name them:
+
+| Container | Address | Why |
+|---|---|---|
+| `hermes-tailscale` | `10.89.71.2` | owns the namespace Caddy runs in, so this is the source address the Webapp sees for forwarded requests |
+| `hermes-web` | `10.89.71.3` | the `Caddyfile`'s `reverse_proxy` target |
+
+`Subnet=10.89.71.0/24` in `hermes-stack.network` makes those stable. Changing it (or any
+of the three) requires deleting the existing network first:
+`podman network stop hermes-stack && podman network rm hermes-stack`, then reinstalling
+and starting the units.
+
+`webapp.host` is `0.0.0.0` because the gateway has its own namespace: the wildcard is
+that bridge, nothing else, and it keeps the sign-in gate on (a wildcard bind is not
+"local-only", so `webapp.public_url`'s gate applies). `127.0.0.1` would be unreachable by
+Caddy across namespaces *and* would be treated as local-only, skipping the gate. Loopback
+aliases such as `127.0.0.2` are rejected outright — `gateway/webapp_listener.py` accepts
+only `127.0.0.1`, `::1`, `localhost`, `0.0.0.0`, `::`, or a non-loopback address of this
+machine, and anything else switches the Webapp off, which Caddy reports as **502**.
+
+The ACL is no longer load-bearing, but keep it narrow anyway as defense in depth: with
+default-deny, granting only the port you use means a future container that does share the
+sidecar's namespace cannot leak a port.
 
 ```json
 { "grants": [ { "src": ["autogroup:member"], "dst": ["hermes-tailscale:443"], "ip": ["tcp:443"] } ] }
 ```
 
-A pre-existing `*:*` or `tcp:*` grant also covers 9120 and 8642; narrow or drop it. The
-ACL is the only layer that survives a regression in a bind address.
+A pre-existing `*:*` or `tcp:*` grant also covers 443 and anything else; narrow or drop it.
 
 ## Units
 
@@ -67,8 +87,8 @@ ACL is the only layer that survives a regression in a bind address.
 
 `TS_USERSPACE=true` is the only mode that works rootless without `NET_ADMIN` or
 `/dev/net/tun`. It joins the stack network, so it takes part in outbound traffic, and it
-owns the network namespace the other two containers join. State lives in
-`runtime/tailscale-state`.
+owns the network namespace Caddy joins (and the fixed `10.89.71.2` on `hermes-stack`). State
+lives in `runtime/tailscale-state`.
 
 No `tailscale serve` or `tailscale funnel` rule is configured, and none is needed: the
 tailnet is a routable L3 network, so a peer connects straight to the tailnet IP on 443.
@@ -77,18 +97,23 @@ tailnet is a routable L3 network, so a peer connects straight to the tailnet IP 
 
 ### hermes-web.container
 
-`Requires=` + `After=` gate startup on Tailscale becoming healthy. `PartOf=` restarts the
-gateway whenever Tailscale restarts, because the gateway lives in Tailscale's network
-namespace. `webapp.host` is `127.0.0.2`, so the gateway is not reachable beside Caddy
-(see [Ports](#ports) for why that is not `127.0.0.1`).
+Its own network namespace, on `hermes-stack` only, at the fixed `IP=10.89.71.3`. That is
+the whole point: the sidecar's namespace is the one `tailscaled` dials into on a peer's
+behalf, so a gateway living there is a tailnet port no matter what address it binds. Here
+`0.0.0.0:9120` means the private bridge and nothing else, and the sign-in gate stays on
+because a wildcard bind is not "local-only" to the Webapp (see [Ports](#ports)).
+
+Nothing orders it after the sidecar any more — it does need `hermes-stack.network`, which
+Quadlet wires automatically. `Notify=healthy` on its `8642` health endpoint is what Caddy
+waits for.
 
 ### hermes-caddy.container
 
-Same namespace and same `PartOf=`, plus `Requires=` + `After=` on `hermes-web.container`
-so the upstream exists before the proxy starts. The `Caddyfile` is mounted read-only;
-`runtime/caddy-data` holds the CA and the issued certificates. The healthcheck is
-`caddy version` — a liveness probe, since the admin API is disabled (`admin off`) and
-nothing depends on this unit's health.
+Same namespace as the sidecar, same `PartOf=`, plus `Requires=` + `After=` on
+`hermes-web.container` so the upstream exists before the proxy starts. The `Caddyfile` is
+mounted read-only; `runtime/caddy-data` holds the CA and the issued certificates. The
+healthcheck is `caddy version` — a liveness probe, since the admin API is disabled
+(`admin off`) and nothing depends on this unit's health.
 
 ## TLS
 
@@ -178,6 +203,9 @@ read by the `openrouter` provider named in `config.yaml`.
 
 ```bash
 bash scripts/install-quadlet.sh --dry-run   # render, substitute paths, run the generator
+# one time, if hermes-stack.network predates the pinned subnet:
+#   systemctl --user stop hermes-caddy hermes-web hermes-tailscale
+#   podman network rm hermes-stack
 bash scripts/install-quadlet.sh             # install into ~/.config/containers/systemd
 loginctl enable-linger "$USER"
 systemctl --user start hermes-caddy.service
@@ -231,9 +259,16 @@ rsync -a runtime/hermes-home/ runtime/caddy-data/ runtime/backup-$(date +%Y%m%d%
   available to rootless container root; see Troubleshooting.
 - **`tailscale serve` must stay off 443** while Caddy holds it. Enabling Tailscale HTTPS
   later would collide with, and re-terminate in front of, this listener.
-- **Never bind a service to `127.0.0.1` in this namespace** (see [Ports](#ports)): with
-  userspace networking, `tailscaled` dials `127.0.0.1:<port>` on behalf of peers, so
-  loopback is a tailnet door. Use another `127.x` address for local-only services.
+- **Changing `hermes-stack.network` needs the network deleted.** The units pin
+  `Subnet=10.89.71.0/24` and fixed container addresses; Podman will not update an
+  existing network in place. Stop the units, then
+  `podman network rm hermes-stack`, reinstall, and start.
+- **A container address must be inside the pinned subnet.** `IP=10.89.71.3` on a network
+  that still has an auto-assigned subnet fails with "requested IP address ... is not in
+  any of the subnets" — the recreate above is the fix.
+- **Assume every listener in the sidecar's namespace is on the tailnet** (see
+  [Ports](#ports)). `127.0.0.1` does not make a port private there, and the Webapp refuses
+  loopback aliases; keep the gateway in its own namespace and grant only `tcp:443`.
 
 ## Troubleshooting
 
@@ -269,17 +304,16 @@ rsync -a runtime/hermes-home/ runtime/caddy-data/ runtime/backup-$(date +%Y%m%d%
   either add `Sysctl=net.ipv4.ip_unprivileged_port_start=0` to `hermes-caddy.container`
   or move the listener to `:8443` in the `Caddyfile` and include the port in
   `HERMES_PUBLIC_HOST` **and** `webapp.public_url`.
-- **`http://<node>:9120` still answers after moving `webapp.host`** — either the gateway
-  was not restarted (`systemctl --user restart hermes-web.service`; `config.yaml` is only
-  read at start) or it is still bound to `127.0.0.1`, which netstack exposes. Confirm the
-  bind inside the namespace with
-  `podman exec hermes-tailscale cat /proc/net/tcp`, where `127.0.0.2:9120` is
-  `0200007F:23A0`; a wildcard `00000000:23A0` means the host key is not being applied.
-  Check the gateway's own API port the same way — `8642` is exposed by default and needs
-  a tailnet ACL, not a bind address.
-- **502 from Caddy** — `hermes-web` is not healthy or `webapp.host` does not match the
-  Caddyfile's `reverse_proxy` target (`scripts/check.sh` compares them); check
-  `podman exec hermes-caddy wget -qO- http://127.0.0.2:9120/` and
+- **`http://<node>:9120` still answers** — the gateway is still sharing the sidecar's
+  namespace. `webapp.host` cannot fix that (see [Ports](#ports)): `hermes-web` must run in
+  its own namespace (`Network=hermes-stack.network`, no `PartOf=hermes-tailscale`).
+  Confirm with `systemctl --user cat hermes-web.service | grep Network=`.
+- **502 from Caddy with `webapp.host must be ...` in the log** — the host value was
+  rejected and the Webapp turned itself off. Only `127.0.0.1`, `::1`, `localhost`,
+  `0.0.0.0`, `::`, or a non-loopback address of this machine are accepted; use `0.0.0.0`.
+- **502 from Caddy** — `hermes-web` is not healthy, or it is not at `10.89.71.3`; check
+  `podman exec hermes-caddy wget -qO- http://10.89.71.3:9120/`,
+  `podman inspect hermes-web --format '{{.NetworkSettings.Networks}}'` and
   `systemctl --user status hermes-web.service`.
 - **Webapp unreachable on the tailnet** — confirm the sidecar is up
   (`podman exec hermes-tailscale tailscale status`) and that 443 is listening inside its

@@ -25,10 +25,10 @@
 	tls internal
 	encode zstd gzip
 
-	# hermes-web binds 127.0.0.2:9120 in this same network namespace. Not
-	# 127.0.0.1: tsnet's netstack rewrites a peer's dial to <node>:<port> into
-	# 127.0.0.1:<port>, so a loopback listener is reachable from the tailnet.
-	reverse_proxy 127.0.0.2:9120 {
+	# The gateway is its own container with its own network namespace, on the
+	# private hermes-stack network. Its 9120 does not exist in this namespace,
+	# so no tailnet peer can reach it.
+	reverse_proxy 10.89.71.3:9120 {
 		# The Webapp streams responses; do not buffer them.
 		flush_interval -1
 	}
