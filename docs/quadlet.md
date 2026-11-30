@@ -28,13 +28,33 @@ deploy/podman/env/            generated, git-ignored, 0600
 | Port | Defined in | Purpose |
 |---|---|---|
 | 443 | `deploy/caddy/Caddyfile` (site address) | HTTPS, on the tailnet IP only |
-| 9120 | `runtime/hermes-home/config.yaml` (`webapp.port`) | Webapp, loopback only behind Caddy |
+| 9120 | `runtime/hermes-home/config.yaml` (`webapp.port`) | Webapp, bound to 127.0.0.2 in the sidecar's namespace — not a tailnet port |
 | 8642 | `deploy/quadlet/hermes-web.container` (`HealthCmd`) | Gateway health endpoint |
 | 9222 | host Chrome, `scripts/brave.sh` | CDP endpoint for browser automation |
 
 No unit publishes a port with `PublishPort=`: every listener lives in the Tailscale
 network namespace, so nothing is bound on the host or LAN. Nothing listens on 80 —
 `auto_https disable_redirects` keeps Caddy from opening it.
+
+**Loopback in that namespace is not private.** With `TS_USERSPACE=true` there is no
+`tailscale0` interface; `tailscaled` terminates each inbound connection in its own
+netstack and dials the service itself, rewriting a connection to this node's own tailnet
+IP to `127.0.0.1` (`wgengine/netstack.go`, `case isTailscaleIP: dialIP = ipv4Loopback`).
+A service bound to `127.0.0.1:<port>` is therefore reachable from every peer allowed to
+open `<port>` — which is why `:9120` worked while `webapp.host` said `127.0.0.1`. The
+gateway binds **127.0.0.2** instead: still local to the namespace, so Caddy reaches it,
+but not the rewritten address, so a peer's dial finds nothing.
+
+This applies to every listener in that namespace, not just 9120: the gateway's health/API
+port (`8642`) is reachable the same way. Close the class of problem with a tailnet ACL
+rather than trusting a bind address — grant `<node>:443` and nothing else:
+
+```json
+{ "grants": [ { "src": ["autogroup:member"], "dst": ["hermes-tailscale:443"], "ip": ["tcp:443"] } ] }
+```
+
+A pre-existing `*:*` or `tcp:*` grant also covers 9120 and 8642; narrow or drop it. The
+ACL is the only layer that survives a regression in a bind address.
 
 ## Units
 
@@ -59,7 +79,8 @@ tailnet is a routable L3 network, so a peer connects straight to the tailnet IP 
 
 `Requires=` + `After=` gate startup on Tailscale becoming healthy. `PartOf=` restarts the
 gateway whenever Tailscale restarts, because the gateway lives in Tailscale's network
-namespace. `webapp.host` is `127.0.0.1`, so the gateway is not reachable beside Caddy.
+namespace. `webapp.host` is `127.0.0.2`, so the gateway is not reachable beside Caddy
+(see [Ports](#ports) for why that is not `127.0.0.1`).
 
 ### hermes-caddy.container
 
@@ -210,6 +231,9 @@ rsync -a runtime/hermes-home/ runtime/caddy-data/ runtime/backup-$(date +%Y%m%d%
   available to rootless container root; see Troubleshooting.
 - **`tailscale serve` must stay off 443** while Caddy holds it. Enabling Tailscale HTTPS
   later would collide with, and re-terminate in front of, this listener.
+- **Never bind a service to `127.0.0.1` in this namespace** (see [Ports](#ports)): with
+  userspace networking, `tailscaled` dials `127.0.0.1:<port>` on behalf of peers, so
+  loopback is a tailnet door. Use another `127.x` address for local-only services.
 
 ## Troubleshooting
 
@@ -245,8 +269,17 @@ rsync -a runtime/hermes-home/ runtime/caddy-data/ runtime/backup-$(date +%Y%m%d%
   either add `Sysctl=net.ipv4.ip_unprivileged_port_start=0` to `hermes-caddy.container`
   or move the listener to `:8443` in the `Caddyfile` and include the port in
   `HERMES_PUBLIC_HOST` **and** `webapp.public_url`.
-- **502 from Caddy** — `hermes-web` is not healthy or `webapp.host` is not `127.0.0.1`;
-  check `podman exec hermes-caddy wget -qO- http://127.0.0.1:9120/` and
+- **`http://<node>:9120` still answers after moving `webapp.host`** — either the gateway
+  was not restarted (`systemctl --user restart hermes-web.service`; `config.yaml` is only
+  read at start) or it is still bound to `127.0.0.1`, which netstack exposes. Confirm the
+  bind inside the namespace with
+  `podman exec hermes-tailscale cat /proc/net/tcp`, where `127.0.0.2:9120` is
+  `0200007F:23A0`; a wildcard `00000000:23A0` means the host key is not being applied.
+  Check the gateway's own API port the same way — `8642` is exposed by default and needs
+  a tailnet ACL, not a bind address.
+- **502 from Caddy** — `hermes-web` is not healthy or `webapp.host` does not match the
+  Caddyfile's `reverse_proxy` target (`scripts/check.sh` compares them); check
+  `podman exec hermes-caddy wget -qO- http://127.0.0.2:9120/` and
   `systemctl --user status hermes-web.service`.
 - **Webapp unreachable on the tailnet** — confirm the sidecar is up
   (`podman exec hermes-tailscale tailscale status`) and that 443 is listening inside its

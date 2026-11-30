@@ -72,12 +72,35 @@ done
 
 # --- TLS front -----------------------------------------------------------
 # hermes-caddy terminates TLS inside the sidecar's namespace and proxies to the
-# gateway over loopback, so the gateway must not also listen on the tailnet IP.
+# gateway on 127.0.0.2 — local to that namespace, but outside the address
+# netstack rewrites peer dials to, so 9120 is not a tailnet port.
 webapp_host=$(section webapp | sed -n 's/^[[:space:]]*host:[[:space:]]*//p' | head -n 1 | tr -d '"')
+webapp_port=$(section webapp | sed -n 's/^[[:space:]]*port:[[:space:]]*//p' | head -n 1 | tr -d '"')
+# Userspace networking means 127.0.0.1 is NOT private: netstack rewrites a peer's
+# dial to <node>:<port> into 127.0.0.1:<port> (wgengine/netstack.go), so anything
+# on loopback is reachable on that port from the tailnet. This is the bug that
+# made http://<node>:9120 work after "loopback-only" was configured.
 case $webapp_host in
-	127.0.0.1 | localhost) ok "webapp.host is loopback (only 443 is exposed on the tailnet)" ;;
-	*) bad "webapp.host is '${webapp_host:-unset}'; it must be 127.0.0.1 so 9120 is not reachable beside Caddy" ;;
+	0.0.0.0 | '' | '::')
+		bad "webapp.host '${webapp_host:-unset}' binds the whole namespace, tailnet side included" ;;
+	127.0.0.1 | localhost)
+		bad "webapp.host $webapp_host is reachable from the tailnet: netstack rewrites peer dials to 127.0.0.1. Use 127.0.0.2" ;;
+	127.*)
+		ok "webapp.host $webapp_host is local to the namespace but outside the netstack rewrite target" ;;
+	*)
+		ok "webapp.host $webapp_host" ;;
 esac
+
+# The proxy target and the bind must be the same address and port, or Caddy
+# silently 502s (or worse, proxies to whatever else holds the port).
+proxy_target=$(sed -n 's/^[[:space:]]*reverse_proxy[[:space:]]*\([^ {]*\).*/\1/p' "$REPO_ROOT/deploy/caddy/Caddyfile" | head -n 1)
+if [ -z "$proxy_target" ]; then
+	bad "deploy/caddy/Caddyfile has no reverse_proxy target"
+elif [ "$proxy_target" = "${webapp_host}:${webapp_port}" ]; then
+	ok "Caddyfile proxies to the Webapp bind (${proxy_target})"
+else
+	bad "Caddyfile proxies to ${proxy_target} but webapp.host:port is ${webapp_host}:${webapp_port}"
+fi
 
 public_url=$(section webapp | sed -n 's/^[[:space:]]*public_url:[[:space:]]*//p' | head -n 1 | tr -d '"')
 case $public_url in

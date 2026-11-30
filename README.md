@@ -10,17 +10,22 @@ compression, approval, vision) and delegated children all use
 
 ```text
 device ──tailnet──▶ hermes-caddy :443  (tls internal, own local CA)
-                         │  reverse_proxy → 127.0.0.1:9120
+                         │  reverse_proxy → 127.0.0.2:9120
                          ▼
-        hermes-web shares this netns, binds 127.0.0.1:9120 (gateway run)
+        hermes-web shares this netns, binds 127.0.0.2:9120 (gateway run)
                          │  HTTPS → openrouter.ai
                          ▼
         deepseek/deepseek-v4.1-flash-1017
 ```
 
 - Only **443** is reachable, and only on the tailnet IP: the listener lives in the
-  Tailscale namespace, so nothing is bound on the host or LAN. The gateway's own port
-  is loopback-only behind Caddy.
+  Tailscale namespace, so nothing is bound on the host or LAN. The gateway sits on
+  `127.0.0.2`, **not** `127.0.0.1` — in userspace mode `tailscaled` dials loopback on a
+  peer's behalf, so `127.0.0.1` is a tailnet door. See
+  [`docs/quadlet.md#ports`](docs/quadlet.md#ports).
+- Every other listener in that namespace (the gateway's `8642` API port) is reachable the
+  same way; restrict the node to `tcp:443` in the tailnet ACL rather than trusting a
+  bind address.
 - TLS comes from Caddy's embedded local CA (`tls internal`). Nothing is validated over
   the network and no name is published to a public log. The trade-off is that each
   client must trust the root once — see [`docs/quadlet.md`](docs/quadlet.md#tls).
@@ -114,6 +119,9 @@ rsync -a runtime/hermes-home/ runtime/caddy-data/ \
 - **The CA is only as good as its distribution.** A new device shows a certificate
   warning until `root.crt` is imported; iOS additionally needs the
   "Certificate Trust Settings" toggle, and Firefox keeps its own store.
+- **The tailnet ACL is the only real wall.** A default `*:*` (or `tcp:*`) grant exposes
+  9120, 8642 and anything else bound inside the sidecar's namespace, whatever the bind
+  address says. Narrow the node to `tcp:443`.
 - **Caddy binds 443 inside the sidecar's namespace.** Unprivileged port start is a
   per-netns sysctl and that namespace belongs to `tailscaled`; if the unit fails with
   `permission denied` on bind, see

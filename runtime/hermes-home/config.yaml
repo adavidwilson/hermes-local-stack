@@ -1,8 +1,11 @@
 webapp:
   enabled: true
-  # Loopback only: hermes-caddy terminates TLS in this same network namespace and
-  # proxies to 127.0.0.1:9120, so 9120 is never reachable from the tailnet.
-  host: "127.0.0.1"
+  # 127.0.0.2, not 127.0.0.1. In userspace networking mode, tsnet's netstack
+  # rewrites a peer's dial to <node>:<port> into 127.0.0.1:<port>
+  # (wgengine/netstack.go, `case isTailscaleIP: dialIP = ipv4Loopback`), so a
+  # listener on 127.0.0.1 is reachable from the whole tailnet. 127/8 is still
+  # local to this namespace, so Caddy reaches it and peers do not.
+  host: "127.0.0.2"
   port: 9120
   # Must equal HERMES_PUBLIC_HOST in .env (rendered into caddy.env); check.sh
   # compares them. The sign-in callback and the Host/Origin guard are built from
