@@ -28,8 +28,10 @@ display:
 model:
   default: deepseek/deepseek-v4.1-flash-1017
   provider: openrouter
+  base_url: https://openrouter.ai/api/v1
+  api_mode: chat_completions
 agent:
-  reasoning_effort: medium
+  reasoning_effort: minimal
   max_turns: 150
 plugins:
   enabled:
@@ -59,13 +61,12 @@ platform_toolsets:
 sessions:
   auto_prune: true
 provider_routing:
-  sort: price
   data_collection: deny
   order:
     - pearl-research
-    - cloudflare
     - tenstorrent
-    - sail-research
+    - cloudflare
+    - deepinfra
 auxiliary:
   review:
     extra_body:
@@ -74,6 +75,7 @@ auxiliary:
           - pearl-research
           - cloudflare
           - tenstorrent
+          - deepinfra
         data_collection: deny
   approval:
     extra_body:
@@ -114,6 +116,7 @@ auxiliary:
           - pearl-research
           - cloudflare
           - tenstorrent
+          - deepinfra
         data_collection: deny
 known_plugin_toolsets:
   cli:
