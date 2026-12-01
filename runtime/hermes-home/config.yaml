@@ -63,8 +63,9 @@ sessions:
 provider_routing:
   data_collection: deny
   order:
-    - pearl-research
+    - sail-research
     - tenstorrent
+    - pearl-research
     - cloudflare
     - deepinfra
 auxiliary:
@@ -72,50 +73,60 @@ auxiliary:
     extra_body:
       provider:
         order:
+          - sail-research
+          - tenstorrent
           - pearl-research
           - cloudflare
-          - tenstorrent
           - deepinfra
         data_collection: deny
   approval:
     extra_body:
       provider:
         order:
-          - wafer
           - sail-research
-          - cloudflare
+          - wafer
+          - tenstorrent
+          - particle-ai
+          - pearl-research
         data_collection: deny
   title_generation:
     extra_body:
       provider:
         order:
-          - wafer
           - sail-research
-          - cloudflare
+          - wafer
+          - tenstorrent
+          - particle-ai
+          - pearl-research
         data_collection: deny
   compression:
     extra_body:
       provider:
         order:
           - sail-research
-          - wafer
+          - tenstorrent
           - pearl-research
+          - cloudflare
+          - deepinfra
         data_collection: deny
   vision:
     extra_body:
       provider:
         order:
           - sail-research
-          - wafer
+          - tenstorrent
           - pearl-research
+          - cloudflare
+          - deepinfra
         data_collection: deny
   background_review:
     extra_body:
       provider:
         order:
+          - sail-research
+          - tenstorrent
           - pearl-research
           - cloudflare
-          - tenstorrent
           - deepinfra
         data_collection: deny
 known_plugin_toolsets:
