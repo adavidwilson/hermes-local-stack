@@ -29,7 +29,7 @@ deploy/podman/env/            generated, git-ignored, 0600
 |---|---|---|
 | 443 | `deploy/caddy/Caddyfile` (site address) | HTTPS, in the sidecar's namespace — the only tailnet port |
 | 9120 | `runtime/hermes-home/config.yaml` (`webapp.port`) | Webapp, on `10.89.71.3` on the private stack network |
-| 8642 | `deploy/quadlet/hermes-web.container` (`HealthCmd`) | Gateway API, same namespace — not a tailnet port |
+| 8642 | `deploy/quadlet/hermes-web.container` (`HealthCmd`) | Gateway API, in the gateway's own namespace — not a tailnet port |
 | 9222 | host Chrome, `scripts/brave.sh` | CDP endpoint for browser automation |
 
 No unit publishes a port with `PublishPort=`, so nothing is bound on the host or LAN.

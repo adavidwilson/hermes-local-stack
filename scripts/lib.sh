@@ -18,6 +18,20 @@ bad()  { printf '  FAIL  %s\n' "$1"; }
 skip() { printf '  skip  %s\n' "$1"; }
 die()  { printf '%s: %s\n' "${0##*/}" "$*" >&2; exit 1; }
 
+# Strip one layer of matching single or double quotes. Values pulled out of .env
+# with sed keep their quotes; render-quadlet-env.sh sources the file instead, so
+# it never needs this. Like the inline code this replaced, a value that opens with
+# a quote but does not close with one loses a character — .env values are quoted
+# in pairs.
+strip_quotes() {
+	local v=$1
+	case $v in
+		\"*) v=${v#\"}; v=${v%\"} ;;
+		\'*) v=${v#\'}; v=${v%\'} ;;
+	esac
+	printf '%s' "$v"
+}
+
 # Podman's systemd generator, wherever the distro puts it.
 generator_bin() {
 	local c

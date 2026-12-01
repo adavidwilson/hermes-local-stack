@@ -17,7 +17,7 @@ while [ $# -gt 0 ]; do
 	case "$1" in
 		--dry-run) dry_run=true ;;
 		--start) start=true ;;
-		-h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+		-h|--help) sed -n '2,9p' "$0"; exit 0 ;;
 		*) die "unknown argument: $1" ;;
 	esac
 	shift
@@ -25,7 +25,7 @@ done
 
 # --- Host preflight ------------------------------------------------------
 preflight() {
-	local version runtime image image_uid linger
+	local version runtime image image_uid linger rootless
 
 	[ "$(id -u)" != 0 ] || die "run as your normal user, not root (rootless units live in the user's systemd session)"
 	[ -f .env ] || die ".env not found — run: cp env.example .env && edit it"
@@ -38,11 +38,11 @@ preflight() {
 	fi
 	ok "podman ${version:-unknown}"
 
-	if ! podman info --format '{{.Host.Security.Rootless}}' >/dev/null 2>&1; then
-		warn "podman info failed; rootless mode could not be confirmed"
-	elif [ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" = "false" ]; then
-		warn "podman reports rootful mode; these units are written for rootless"
-	fi
+	rootless=$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null || true)
+	case $rootless in
+		false) warn "podman reports rootful mode; these units are written for rootless" ;;
+		'') warn "podman info failed; rootless mode could not be confirmed" ;;
+	esac
 
 	# runc cannot mount sysfs inside the keep-id user namespace; the unit pins crun.
 	command -v crun >/dev/null 2>&1 \
@@ -147,10 +147,7 @@ install_units() {
 extra_workspace_dropin() {
 	local unit_dir=$1 dropin_dir=$1/hermes-web.container.d extra extra_path
 	extra=$(sed -n 's/^[[:space:]]*\(export[[:space:]]*\)\{0,1\}HERMES_EXTRA_WORKSPACE[[:space:]]*=[[:space:]]*//p' .env | tail -n1)
-	case $extra in
-		\"*) extra=${extra#\"}; extra=${extra%\"} ;;
-		\'*) extra=${extra#\'}; extra=${extra%\'} ;;
-	esac
+	extra=$(strip_quotes "$extra")
 	if [ -z "$extra" ]; then
 		rm -f "$dropin_dir/10-extra-workspace.conf"
 		rmdir "$dropin_dir" 2>/dev/null || true
@@ -210,8 +207,8 @@ Installed. Next:
   systemctl --user status hermes-caddy.service hermes-web.service hermes-tailscale.service
   journalctl --user -u hermes-caddy.service -n 50
 
-hermes-caddy does not start until hermes-web is healthy, which does not start
-until tailscale is healthy (Notify=healthy).
+hermes-caddy requires both hermes-web and hermes-tailscale and starts only once
+each reports healthy (Notify=healthy). hermes-web no longer depends on the sidecar.
 EOF
 
 if $start; then

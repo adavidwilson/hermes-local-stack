@@ -20,7 +20,7 @@ while [ $# -gt 0 ]; do
 	case "$1" in
 		--env-file) env_file=${2:?--env-file needs a value}; shift ;;
 		--out-dir) out_dir=${2:?--out-dir needs a value}; shift ;;
-		-h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+		-h|--help) sed -n '2,12p' "$0"; exit 0 ;;
 		*) die "unknown argument: $1" ;;
 	esac
 	shift

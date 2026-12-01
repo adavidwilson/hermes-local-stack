@@ -13,7 +13,8 @@
 	# Nothing listens on :80 in the tailnet namespace, and a redirect site would
 	# add a second privileged-port bind that can fail on a rootless netns.
 	auto_https disable_redirects
-	# No admin API: it would be reachable on the shared loopback from hermes-web.
+	# No admin API: nothing uses it, and it would add one more listener to the
+	# namespace the tailnet reaches.
 	admin off
 }
 

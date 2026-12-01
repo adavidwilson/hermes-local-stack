@@ -29,8 +29,7 @@ device ──tailnet──▶ hermes-caddy :443  (tls internal, own local CA)
 - TLS comes from Caddy's embedded local CA (`tls internal`). Nothing is validated over
   the network and no name is published to a public log. The trade-off is that each
   client must trust the root once — see [`docs/quadlet.md`](docs/quadlet.md#tls).
-- `hermes-web` shares Tailscale's network namespace
-  (`Network=hermes-tailscale.container`); the dashboard (9119) is not run.
+- The Webapp dashboard (9119) is not run; only the Webapp itself is served.
 - No devices are passed into any container, so the host GPU is not part of this stack.
 - Every port is listed once, in [`docs/quadlet.md`](docs/quadlet.md#ports).
 

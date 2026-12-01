@@ -10,6 +10,7 @@ set -uo pipefail
 cd "$REPO_ROOT"
 
 fail=0
+# lib.sh's bad() only prints; here it also records the failure for the exit status.
 bad() { printf '  FAIL  %s\n' "$1"; fail=1; }
 
 config=$REPO_ROOT/runtime/hermes-home/config.yaml
@@ -79,10 +80,9 @@ for f in hermes-tailscale.container hermes-web.container; do
 done
 
 # --- TLS front -----------------------------------------------------------
-# hermes-caddy terminates TLS inside the sidecar's namespace and proxies to the
-# gateway on loopback. Nothing bound in that namespace is private: userspace
-# netstack dials the node's own services on a peer's behalf, so the ACL is what
-# keeps 9120 off the tailnet.
+# hermes-caddy terminates TLS inside the sidecar's namespace and proxies over the
+# private stack bridge to the gateway's fixed address. The gateway is *not* in
+# that namespace, so its 9120 cannot be reached the way a peer reaches 443.
 webapp_host=$(section webapp | sed -n 's/^[[:space:]]*host:[[:space:]]*//p' | head -n 1 | tr -d '"')
 webapp_port=$(section webapp | sed -n 's/^[[:space:]]*port:[[:space:]]*//p' | head -n 1 | tr -d '"')
 # webapp.host accepts only 127.0.0.1/::1/localhost, 0.0.0.0/::, or one non-loopback
@@ -139,7 +139,7 @@ public_host=${public_host%:*}
 # Webapp's Host/Origin guard rejects, and sign-in would fail.
 if [ -f .env ]; then
 	env_host=$(sed -n 's/^[[:space:]]*\(export[[:space:]]*\)\{0,1\}HERMES_PUBLIC_HOST[[:space:]]*=[[:space:]]*//p' .env | tail -n 1)
-	case $env_host in \"*) env_host=${env_host#\"}; env_host=${env_host%\"} ;; \'*) env_host=${env_host#\'}; env_host=${env_host%\'} ;; esac
+	env_host=$(strip_quotes "$env_host")
 	if [ -z "$env_host" ]; then
 		bad "HERMES_PUBLIC_HOST is missing from .env — the Caddy site address has no value"
 	elif [ -n "$public_host" ] && [ "$env_host" != "$public_host" ]; then
@@ -210,8 +210,14 @@ else
 	warn "provider_routing.models has no entry for ${default_model}"
 fi
 
-if grep -qE '^(providers:|[[:space:]]+llama-cpp:|[[:space:]]+base_url:)' "$config"; then
+# A local provider would show up as its own `providers:` block or a llama.cpp
+# server. `model.base_url` is expected and correct for OpenRouter, so only a
+# base_url that points somewhere else is a failure.
+base_url=$(section model | sed -n 's/^[[:space:]]*base_url:[[:space:]]*//p' | head -n 1 | tr -d '"')
+if grep -qE '^(providers:|[[:space:]]+(llama-cpp|server-vulkan):)' "$config"; then
 	bad "config.yaml still defines a local/self-hosted provider"
+elif [ -n "$base_url" ] && [ "$base_url" != "https://openrouter.ai/api/v1" ]; then
+	bad "model.base_url is ${base_url}, not the OpenRouter endpoint"
 else
 	ok "config.yaml defines no local provider"
 fi
