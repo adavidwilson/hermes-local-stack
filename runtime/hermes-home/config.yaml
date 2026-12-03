@@ -21,7 +21,7 @@ telemetry:
     enabled: false
     send: false
     offer_version: 2
-_config_version: 54
+_config_version: 56
 display:
   in_app_tours: false
   in_app_tips: false

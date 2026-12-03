@@ -7,7 +7,7 @@ Description=Hermes web gateway (rootless, s6 image)
 
 [Container]
 ContainerName=hermes-web
-Image=docker.io/nousresearch/hermes-agent:v0.23.3
+Image=docker.io/nousresearch/hermes-agent:v0.23.6
 Exec=gateway run
 # Ownership, crun and User=0: see docs/quadlet.md#ownership
 UserNS=keep-id:uid=10000,gid=10000
