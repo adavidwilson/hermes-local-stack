@@ -4,6 +4,10 @@ Description=Hermes web gateway (rootless, s6 image)
 # reachable from the tailnet: tsnet's netstack dials services inside the
 # sidecar's namespace, and 9120 does not exist there. Caddy routes to this
 # container by address. See docs/quadlet.md#ports.
+# The cost ranking writes provider_routing into config.yaml before the gateway reads
+# it; Wants (not Requires) keeps a failed ranking off the boot path. docs/quadlet.md#cost-rank
+Wants=hermes-cost-rank.container
+After=hermes-cost-rank.container
 
 [Container]
 ContainerName=hermes-web

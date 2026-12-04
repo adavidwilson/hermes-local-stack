@@ -17,7 +17,7 @@ config=$REPO_ROOT/runtime/hermes-home/config.yaml
 section() { awk -v key="$1:" '$0 ~ "^"key"$"{f=1;next} /^[^[:space:]#]/{f=0} f' "$config"; }
 
 # --- Units ---------------------------------------------------------------
-for f in hermes-stack.network hermes-tailscale.container hermes-web.container hermes-caddy.container; do
+for f in hermes-stack.network hermes-tailscale.container hermes-web.container hermes-caddy.container hermes-cost-rank.container; do
 	[ -f "$UNITS_DIR/$f" ] && ok "$f present" || bad "missing deploy/quadlet/$f"
 done
 
@@ -78,6 +78,26 @@ grep -qx 'NetworkName=hermes-stack' "$UNITS_DIR/hermes-stack.network" \
 for f in hermes-tailscale.container hermes-web.container; do
 	assert_line "$f" 'Notify=healthy' 'After= will not wait for healthy'
 done
+
+# --- Boot-time cost ranking ----------------------------------------------
+# The ranker must finish before the gateway reads config.yaml, must not keep a
+# container alive after it writes the pin, and must stay keyless.
+assert_line hermes-cost-rank.container 'Type=oneshot' \
+	'a long-running container would leave podman waiting and the boot chain stuck'
+assert_line hermes-cost-rank.container 'RemainAfterExit=yes' \
+	'without it the unit reads inactive (dead) after writing the pin'
+assert_line hermes-web.container 'After=hermes-cost-rank.container' \
+	'the gateway would read config.yaml before the pin is rewritten'
+grep -qxF 'Wants=hermes-cost-rank.container' "$UNITS_DIR/hermes-web.container" \
+	&& ok 'ranking failure does not block the gateway (Wants, not Requires)' \
+	|| bad 'hermes-web must Want (not Require) the ranking unit'
+assert_line hermes-cost-rank.container 'Volume=@REPO@/runtime/hermes-home:/opt/data' \
+	'state.db is read and config.yaml is written through this mount'
+if grep -q 'hermes-web.env' "$UNITS_DIR/hermes-cost-rank.container"; then
+	bad 'the ranker mounts hermes-web.env; it is keyless by design and needs no API key'
+else
+	ok 'the ranker carries no API key'
+fi
 
 # --- TLS front -----------------------------------------------------------
 # hermes-caddy terminates TLS inside the sidecar's namespace and proxies over the

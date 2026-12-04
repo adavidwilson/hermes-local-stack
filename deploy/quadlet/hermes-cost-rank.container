@@ -1,0 +1,32 @@
+[Unit]
+Description=Hermes provider cost ranking (one-shot at boot, no API key)
+
+[Container]
+ContainerName=hermes-cost-rank
+HostName=hermes-cost-rank
+Image=docker.io/nousresearch/hermes-agent:v0.23.6
+GlobalArgs=--runtime=crun
+# Same ownership contract as hermes-web: the CLI writes config.yaml as hermes.
+UserNS=keep-id:uid=10000,gid=10000
+User=10000
+Environment=HERMES_HOME=/opt/data
+# The image entrypoint is the hermes launcher, so it has to be replaced for Exec to
+# be the script rather than arguments to the agent. `env` resolves python3 on PATH.
+Entrypoint=/usr/bin/env
+Exec=python3 /opt/rank/or-cheapest-providers.py --apply
+# state.db is read, config.yaml is written; the script is mounted read-only.
+Volume=@REPO@/runtime/hermes-home:/opt/data
+Volume=@REPO@/scripts/or-cheapest-providers.py:/opt/rank/or-cheapest-providers.py:ro
+# Outbound to openrouter.ai only. No PublishPort and no listener.
+Network=hermes-stack.network
+LogDriver=journald
+
+[Service]
+# The container exits when the ranking is written; oneshot is what lets the gateway
+# be ordered after it without a restart policy fighting the exit.
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=300
+
+[Install]
+WantedBy=default.target

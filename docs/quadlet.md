@@ -1,6 +1,6 @@
 # Quadlet deployment
 
-Three containers and one network, all owned by the invoking user's systemd session. This
+Four containers and one network, all owned by the invoking user's systemd session. This
 file is the single reference: units, TLS, ownership mapping, env-file format, ports, and
 the failure modes that have already happened here.
 
@@ -12,12 +12,15 @@ deploy/quadlet/
   hermes-tailscale.container  Tailscale sidecar, userspace mode
   hermes-web.container        gateway, own netns on the stack network
   hermes-caddy.container      TLS gateway, shares tailscale's netns
+  hermes-cost-rank.container  one-shot: ranks providers, writes provider_routing
 deploy/caddy/
   Caddyfile                   the only TLS/certificate configuration
 deploy/podman/env/            generated, git-ignored, 0600
   tailscale.env
   caddy.env
   hermes-web.env
+scripts/
+  or-cheapest-providers.py    the ranker the one-shot runs (keyless)
 ```
 
 `@REPO@` in the units is replaced with the absolute repo path by
@@ -121,6 +124,31 @@ Same namespace as the sidecar, same `PartOf=`, plus `Requires=` + `After=` on
 mounted read-only; `runtime/caddy-data` holds the CA and the issued certificates. The
 healthcheck is `caddy version` — a liveness probe, since the admin API is disabled
 (`admin off`) and nothing depends on this unit's health.
+
+### hermes-cost-rank.container
+
+A one-shot that runs before `hermes-web` on every boot. It re-ranks the model's provider
+endpoints on the ledger's own token mix and writes the five cheapest into
+`provider_routing.order`/`.only` plus each `auxiliary.<task>.extra_body.provider`, then
+exits — that is why it sets `Type=oneshot` + `RemainAfterExit=yes` instead of a restart
+policy (systemd rejects `Restart=` on a oneshot, and a container that stayed alive would
+hold the boot chain).
+
+`Entrypoint=/usr/bin/env` is load-bearing: the image's entrypoint is the hermes launcher,
+so without the override `Exec=` would arrive as arguments to the agent rather than as
+`python3 <script>`. The script itself mounts read-only and never needs an API key, so the
+unit deliberately does not mount `deploy/podman/env/hermes-web.env` — that file carries
+`OPENROUTER_API_KEY`, and the ranking reads only public endpoints.
+
+`hermes-web` gets `Wants=` + `After=` on it, not `Requires=`. Ordering is what makes the
+pin visible to the gateway at start; `Wants` keeps a failed ranking (openrouter
+unreachable at boot, or a slug that has no servable ZDR rows) from failing the boot. The
+previous `order` simply stays in force, and the log line says why:
+
+```bash
+journalctl --user -u hermes-cost-rank.service -n 40
+systemctl --user restart hermes-cost-rank.service   # re-rank on demand
+```
 
 ## TLS
 
