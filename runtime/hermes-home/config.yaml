@@ -36,7 +36,9 @@ agent:
 plugins:
   enabled:
     - disk-cleanup
+    - hermes-mobile-app-connector
     - security-guidance
+  disabled: []
 stt:
   enabled: true
 # Deliberately a subset of the built-in toolsets: no tts/video/image_gen/x_search.
@@ -65,9 +67,15 @@ provider_routing:
   order:
     - sail-research
     - tenstorrent
-    - pearl-research
-    - cloudflare
     - cohere
+    - relace
+    - pearl-research
+  only:
+    - sail-research
+    - tenstorrent
+    - cohere
+    - relace
+    - pearl-research
 auxiliary:
   review:
     extra_body:
@@ -85,20 +93,32 @@ auxiliary:
         order:
           - sail-research
           - wafer
+          - cohere
           - tenstorrent
-          - particle-ai
           - pearl-research
         data_collection: deny
+        only:
+          - sail-research
+          - wafer
+          - cohere
+          - tenstorrent
+          - pearl-research
   title_generation:
     extra_body:
       provider:
         order:
           - sail-research
+          - cohere
           - tenstorrent
           - wafer
           - pearl-research
-          - cloudflare
         data_collection: deny
+        only:
+          - sail-research
+          - cohere
+          - tenstorrent
+          - wafer
+          - pearl-research
   compression:
     extra_body:
       provider:
@@ -125,10 +145,16 @@ auxiliary:
         order:
           - sail-research
           - tenstorrent
-          - pearl-research
-          - cloudflare
           - cohere
+          - relace
+          - pearl-research
         data_collection: deny
+        only:
+          - sail-research
+          - tenstorrent
+          - cohere
+          - relace
+          - pearl-research
 known_plugin_toolsets:
   cli:
     - a2a
@@ -159,3 +185,5 @@ known_builtin_toolsets:
     - vision
     - web
     - x_search
+_default_plugins_installed:
+  - hermes-mobile-app-connector
